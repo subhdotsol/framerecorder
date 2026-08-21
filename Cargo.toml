@@ -1,0 +1,11 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# Lets `cargo run` start the app. Use `--workspace` to build or test everything.
+default-members = ["crates/app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+repository = "https://github.com/subhdotsol/framerecorder"
+publish = false

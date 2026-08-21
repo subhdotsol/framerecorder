@@ -1,0 +1,6 @@
+# Local reference only, never push
+/Recordly/
+/temp/
+
+# Build output
+/target/
