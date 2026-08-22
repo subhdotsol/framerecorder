@@ -9,4 +9,14 @@ publish.workspace = true
 [dependencies]
 # Already used by screencapturekit. Needed directly for display modes.
 apple-cf = "=0.12.0"
+# Free disk space.
+libc = { version = "0.2", default-features = false }
+# The system cursor's shape, for the cursor log.
+objc2 = { version = "=0.6.5", default-features = false, features = ["std"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSCursor", "NSImage"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSData"] }
 screencapturekit = { version = "=12.0.2", features = ["macos_15_0"] }
+
+[dev-dependencies]
+# Cursor shapes only load in a process that has an application object.
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSApplication", "NSResponder"] }

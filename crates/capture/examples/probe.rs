@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::time::{Duration, Instant};
 
-use capture::{Capture, Display, FrameExt, FrameStatus, Settings};
+use capture::{Capture, Display, FrameExt, FrameStatus, Settings, Source};
 
 const USAGE: &str = "usage: probe list | run|cycles [SECONDS|COUNT] [DISPLAY_ID] [FPS] [QUEUE]";
 
@@ -149,7 +149,7 @@ fn run(
     let errors = sender.clone();
     let overflow = unlogged.clone();
     let capture = Capture::start(
-        display,
+        Source::Display(display),
         settings,
         move |frame| {
             let received = now();
@@ -222,6 +222,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let settings = Settings {
         fps: number(3)?.unwrap_or(defaults.fps),
         queue_depth: number(4)?.unwrap_or(defaults.queue_depth),
+        size: None,
     };
 
     if !capture::has_permission() && !capture::request_permission() {
