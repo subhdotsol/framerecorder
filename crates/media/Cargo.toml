@@ -1,8 +1,18 @@
 [package]
 name = "media"
-description = "Shared frame, audio and time types"
+description = "Writing video files, shared by recording and export"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+
+[dependencies]
+block2 = "0.6"
+# `exception`: AVAssetWriter throws when a file fails between our check and our write.
+objc2 = { version = "=0.6.5", default-features = false, features = ["std", "exception"] }
+objc2-av-foundation = { version = "=0.3.2", default-features = false, features = ["std", "AVAsset", "AVAssetImageGenerator", "AVAssetTrack", "AVAssetWriter", "AVAssetWriterInput", "AVAsynchronousKeyValueLoading", "AVMediaFormat", "AVVideoSettings", "block2", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media"] }
+objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std"] }
+objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["std", "CGImage"] }
+objc2-core-media = { version = "=0.3.2", default-features = false, features = ["std", "CMTime"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSError", "NSString", "NSURL", "NSValue"] }

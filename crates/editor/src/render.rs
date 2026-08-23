@@ -1,0 +1,862 @@
+//! Draws finished frames with Metal. The preview and the export use the same code.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::path::Path;
+use std::ptr::{self, NonNull};
+
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2_core_foundation::{CFRetained, CFString};
+use objc2_core_video::*;
+use objc2_foundation::NSString;
+use objc2_metal::*;
+
+use crate::log::Log;
+use crate::motion::{Motion, View};
+use crate::paint::{self, CaptionSpace, Device, PointerImage, Texture};
+use crate::scene::{Background, ClickEffect, Color, Scene};
+
+pub type Reason = String;
+type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
+type Encoder = ProtocolObject<dyn MTLRenderCommandEncoder>;
+
+const SHADER: &str = include_str!("shader.metal");
+/// Distances, compared with the shorter side of the canvas.
+const SHADOW: f32 = 0.06;
+const BLUR: f32 = 0.09;
+/// How much smaller the facecam gets while zoomed in, and the pointer while pressed.
+const FACECAM_SHRINK: f32 = 0.3;
+const POINTER_PRESS: f32 = 0.5;
+/// How far the pointer leans at most, in radians, and for one width per second.
+const LEAN: f32 = 0.6;
+const LEAN_SPEED: f32 = 0.5;
+/// Seconds that a click can be seen, and its size in points.
+const CLICK: f64 = 0.6;
+const CLICK_SIZE: f32 = 60.0;
+const HALO: Color = [1.0, 0.85, 0.25];
+/// Seconds in which a caption appears.
+const FADE: f64 = 0.12;
+
+/// The colors of our own wallpapers, from the top to the bottom.
+pub const WAVES: [[Color; 3]; 16] = [
+    [[0.42, 0.55, 0.98], [0.60, 0.36, 0.93], [0.95, 0.45, 0.62]],
+    [[0.98, 0.76, 0.45], [0.96, 0.47, 0.35], [0.67, 0.20, 0.47]],
+    [[0.55, 0.87, 0.93], [0.20, 0.57, 0.90], [0.10, 0.22, 0.62]],
+    [[0.75, 0.93, 0.62], [0.17, 0.68, 0.53], [0.04, 0.32, 0.42]],
+    [[0.10, 0.12, 0.28], [0.26, 0.20, 0.62], [0.58, 0.30, 0.86]],
+    [[0.99, 0.86, 0.80], [0.97, 0.62, 0.66], [0.75, 0.40, 0.72]],
+    [[0.96, 0.97, 0.99], [0.80, 0.85, 0.93], [0.56, 0.65, 0.82]],
+    [[0.20, 0.22, 0.27], [0.11, 0.12, 0.16], [0.04, 0.05, 0.07]],
+    [[0.99, 0.60, 0.30], [0.91, 0.24, 0.37], [0.27, 0.13, 0.51]],
+    [[0.36, 0.89, 0.80], [0.26, 0.54, 0.95], [0.52, 0.27, 0.88]],
+    [[0.98, 0.89, 0.55], [0.60, 0.80, 0.44], [0.13, 0.50, 0.42]],
+    [[0.05, 0.16, 0.33], [0.05, 0.38, 0.58], [0.28, 0.76, 0.80]],
+    [[0.93, 0.78, 0.98], [0.62, 0.62, 0.98], [0.30, 0.42, 0.90]],
+    [[0.40, 0.07, 0.15], [0.78, 0.15, 0.22], [0.99, 0.55, 0.36]],
+    [[0.90, 0.86, 0.79], [0.75, 0.66, 0.55], [0.45, 0.38, 0.33]],
+    [[0.14, 0.27, 0.22], [0.25, 0.46, 0.33], [0.66, 0.77, 0.49]],
+];
+
+/// Has to match `Quad` in the shader.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Quad {
+    area: [f32; 4],
+    source: [f32; 4],
+    color: [f32; 4],
+    second: [f32; 4],
+    third: [f32; 4],
+    canvas: [f32; 2],
+    radius: f32,
+    opacity: f32,
+    grow: f32,
+    kind: f32,
+    direction: [f32; 2],
+    softness: f32,
+    angle: f32,
+    pivot: [f32; 2],
+}
+
+/// The side of a canvas that is given, in pixels.
+#[derive(Clone, Copy)]
+pub enum Side {
+    Short(u32),
+    Long(u32),
+    /// As large as the recording.
+    Recorded,
+}
+
+/// The size of a finished video with this longer side, or as large as the recording.
+pub fn output_size(scene: &Scene, recorded: (u32, u32), long: Option<u32>) -> (u32, u32) {
+    canvas(scene, recorded, long.map_or(Side::Recorded, Side::Long))
+}
+
+/// The size of a picture with this `side`, in the shape that `scene` asks for.
+pub fn canvas(scene: &Scene, recorded: (u32, u32), side: Side) -> (u32, u32) {
+    let recorded = [
+        f64::from(recorded.0) * f64::from(scene.crop[2]),
+        f64::from(recorded.1) * f64::from(scene.crop[3]),
+    ];
+    let aspect = match scene.aspect {
+        Some((w, h)) => f64::from(w) / f64::from(h),
+        None => recorded[0] / recorded[1],
+    };
+    let stretch = aspect.max(1.0 / aspect);
+    let short = match side {
+        Side::Short(side) => f64::from(side),
+        Side::Long(side) => f64::from(side) / stretch,
+        Side::Recorded => recorded[0].min(recorded[1]),
+    };
+    let long = short * stretch;
+    let even = |side: f64| ((side / 2.0).round() as u32 * 2).max(2);
+    let (short, long) = (even(short), even(long));
+    if aspect >= 1.0 {
+        (long, short)
+    } else {
+        (short, long)
+    }
+}
+
+pub struct Renderer {
+    device: Retained<Device>,
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    cache: CFRetained<CVMetalTextureCache>,
+    gradient: Pipeline,
+    waves: Pipeline,
+    blurred: Pipeline,
+    click: Pipeline,
+    shadow: Pipeline,
+    video: Pipeline,
+    sprite: Pipeline,
+    size: (u32, u32),
+    scene: Scene,
+    motion: Motion,
+    log: Log,
+    /// The finished background. It is drawn once, and again after a change.
+    backdrop: Option<Texture>,
+    pointers: HashMap<String, Option<PointerImage>>,
+    /// The caption on screen, by its number and that of the spoken word.
+    caption: Option<(usize, Option<usize>, Texture, [f32; 2])>,
+}
+
+/// The pictures that belong to one moment of the video.
+pub struct Pictures<'a> {
+    pub screen: &'a CVPixelBuffer,
+    pub facecam: Option<&'a CVPixelBuffer>,
+}
+
+impl Renderer {
+    pub fn new(scene: Scene, log: Log, length: f64, size: (u32, u32)) -> Result<Self, Reason> {
+        let device = MTLCreateSystemDefaultDevice().ok_or("this Mac has no graphics support")?;
+        let queue = device.newCommandQueue().ok_or("Metal is not available")?;
+        let library = device
+            .newLibraryWithSource_options_error(&NSString::from_str(SHADER), None)
+            .map_err(|error| error.localizedDescription().to_string())?;
+        let pipeline = |name| pipeline(&device, &library, name);
+        let motion = Motion::new(&log, &scene.pointer, &scene.zooms, scene.crop, length);
+        Ok(Self {
+            cache: texture_cache(&device)?,
+            gradient: pipeline("gradient")?,
+            waves: pipeline("waves")?,
+            blurred: pipeline("blurred")?,
+            click: pipeline("click")?,
+            shadow: pipeline("shadow")?,
+            video: pipeline("video")?,
+            sprite: pipeline("sprite")?,
+            queue,
+            size,
+            motion,
+            log,
+            backdrop: None,
+            pointers: HashMap::new(),
+            caption: None,
+            scene,
+            device,
+        })
+    }
+
+    pub(crate) fn device(&self) -> &Device {
+        &self.device
+    }
+
+    pub(crate) fn scene(&self) -> &Scene {
+        &self.scene
+    }
+
+    pub(crate) fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    /// Changes the look.
+    pub(crate) fn set_scene(&mut self, scene: Scene, length: f64) {
+        let old = std::mem::replace(&mut self.scene, scene);
+        let scene = &self.scene;
+        let has_moved = old.zooms != scene.zooms || old.crop != scene.crop;
+        // Working out all movement again is quick, but not needed for a new color.
+        if has_moved || old.pointer != scene.pointer {
+            self.motion = Motion::new(&self.log, &scene.pointer, &scene.zooms, scene.crop, length);
+            self.pointers.clear();
+        }
+        self.caption = None;
+        if old.background != scene.background || old.blur != scene.blur {
+            self.backdrop = None;
+        }
+    }
+
+    pub(crate) fn set_size(&mut self, size: (u32, u32)) {
+        if size != self.size {
+            self.size = size;
+            self.caption = None;
+            self.pointers.clear();
+            self.backdrop = None;
+        }
+    }
+
+    /// Starts to draw the moment `time` into `target`, which holds BGRA pixels.
+    pub fn draw(
+        &mut self,
+        time: f64,
+        pictures: &Pictures,
+        target: &CVPixelBuffer,
+    ) -> Result<Drawing, Reason> {
+        let target = self.texture(target, 0, MTLPixelFormat::BGRA8Unorm)?;
+        let texture = CVMetalTextureGetTexture(&target).ok_or("no texture")?;
+        let mut drawing = self.draw_texture(time, pictures, &texture, None)?;
+        drawing.textures.push(target);
+        Ok(drawing)
+    }
+
+    /// The same for any texture. `show` is what it belongs to, if it is on screen.
+    pub(crate) fn draw_texture(
+        &mut self,
+        time: f64,
+        pictures: &Pictures,
+        target: &ProtocolObject<dyn MTLTexture>,
+        show: Option<&ProtocolObject<dyn MTLDrawable>>,
+    ) -> Result<Drawing, Reason> {
+        let commands = self.queue.commandBuffer().ok_or("Metal is out of memory")?;
+        self.prepare(time, &commands)?;
+        let encoder = commands
+            .renderCommandEncoderWithDescriptor(&pass(target))
+            .ok_or("Metal is out of memory")?;
+
+        let canvas = [self.size.0 as f32, self.size.1 as f32];
+        if let Some(backdrop) = &self.backdrop {
+            draw(&encoder, &self.sprite, &whole(canvas), &[backdrop]);
+        }
+        let view = self.motion.view(time);
+        let screen = self.planes(pictures.screen)?;
+        let size = picture_size(pictures.screen);
+        let [.., width, height] = self.scene.crop;
+        let area = self.screen_area(canvas, [size[0] * width, size[1] * height], view);
+        self.draw_screen(&encoder, canvas, area, view, &screen);
+        self.draw_pointer(&encoder, canvas, area, view, time);
+        let facecam = pictures.facecam.filter(|_| self.scene.facecam.is_shown);
+        let facecam = match facecam {
+            Some(picture) => Some((self.planes(picture)?, picture_size(picture))),
+            None => None,
+        };
+        if let Some((planes, size)) = &facecam {
+            self.draw_facecam(&encoder, canvas, view, planes, *size);
+        }
+        self.draw_caption(&encoder, canvas, time);
+        encoder.endEncoding();
+        if let Some(show) = show {
+            commands.presentDrawable(show);
+        }
+        commands.commit();
+        CVMetalTextureCache::flush(&self.cache, 0);
+        let mut textures = vec![screen.luma, screen.chroma];
+        textures.extend(facecam.into_iter().flat_map(|(p, _)| [p.luma, p.chroma]));
+        Ok(Drawing { commands, textures })
+    }
+
+    /// Makes pictures that this frame needs and an earlier one did not.
+    fn prepare(
+        &mut self,
+        time: f64,
+        commands: &ProtocolObject<dyn MTLCommandBuffer>,
+    ) -> Result<(), Reason> {
+        if self.backdrop.is_none() {
+            self.backdrop = Some(self.make_backdrop(commands)?);
+        }
+        let shape = self.shape(time).to_owned();
+        if self.shows_pointer() && !self.pointers.contains_key(&shape) {
+            let pointer = &self.scene.pointer;
+            let level = self.scene.zooms.iter().map(|z| z.level).fold(1.0, f32::max);
+            let scale = f64::from(self.size.0) / self.points() * f64::from(pointer.size * level);
+            let image = paint::pointer(
+                &self.device,
+                pointer.style,
+                pointer.click_color,
+                &shape,
+                scale,
+            );
+            if let Some(image) = &image {
+                make_smaller_versions(commands, &image.texture);
+            }
+            self.pointers.insert(shape, image);
+        }
+        self.prepare_caption(time);
+        Ok(())
+    }
+
+    fn prepare_caption(&mut self, time: f64) {
+        let look = &self.scene.caption_look;
+        let mut captions = self.scene.captions.iter();
+        let now = captions.position(|c| c.start <= time && time < c.end);
+        let now = now.filter(|_| look.are_shown).map(|i| {
+            let words = &self.scene.captions[i].words;
+            // The last word that has begun. Without times, no word is special.
+            let spoken = words.iter().rposition(|word| word.start <= time);
+            (i, spoken.or((!words.is_empty()).then_some(0)))
+        });
+        if now == self.caption.as_ref().map(|(i, spoken, ..)| (*i, *spoken)) {
+            return;
+        }
+        let side = self.size.0.min(self.size.1).into();
+        let space = CaptionSpace {
+            side,
+            width: f64::from(self.size.0) * f64::from(look.width),
+            scale: look.size.into(),
+        };
+        self.caption = now.and_then(|(i, spoken)| {
+            let caption = &self.scene.captions[i];
+            // The text counts, because it may have been corrected.
+            let words: Vec<&str> = caption.text.split_whitespace().collect();
+            let has_times = words.len() == caption.words.len();
+            let spoken = spoken.filter(|_| has_times);
+            let (texture, size) =
+                paint::caption(&self.device, &words, spoken, look.style, look.color, &space)?;
+            Some((i, now.and_then(|(_, spoken)| spoken), texture, size))
+        });
+    }
+
+    /// One of our wallpapers, for choosing it.
+    pub(crate) fn wallpaper(&self, number: usize, size: (usize, usize)) -> Option<Texture> {
+        let commands = self.queue.commandBuffer()?;
+        let quad = waves(number, [size.0 as f32, size.1 as f32]);
+        let target = new_texture(&self.device, size, 1, MTLStorageMode::Shared).ok()?;
+        draw_into(&commands, &target, &self.waves, &quad, &[]).ok()?;
+        commands.commit();
+        commands.waitUntilCompleted();
+        Some(target)
+    }
+
+    /// Draws the background into a picture of its own.
+    fn make_backdrop(
+        &self,
+        commands: &ProtocolObject<dyn MTLCommandBuffer>,
+    ) -> Result<Texture, Reason> {
+        let canvas = [self.size.0 as f32, self.size.1 as f32];
+        let opaque = |[r, g, b]: Color| [r, g, b, 1.0];
+        let size = (self.size.0 as usize, self.size.1 as usize);
+        let whole = whole(canvas);
+        let sharp = match &self.scene.background {
+            Background::Image(path) => {
+                let image = paint::image(&self.device, path, size);
+                let name = path.display();
+                image.ok_or_else(|| format!("the background {name} cannot be opened"))?
+            }
+            drawn => {
+                let (pipeline, quad) = match drawn {
+                    Background::Color(color) => {
+                        let color = opaque(*color);
+                        let second = color;
+                        let direction = [1.0, 0.0];
+                        (
+                            &self.gradient,
+                            Quad {
+                                color,
+                                second,
+                                direction,
+                                ..whole
+                            },
+                        )
+                    }
+                    Background::Gradient { from, to, angle } => {
+                        let (y, x) = angle.to_radians().sin_cos();
+                        let (color, second) = (opaque(*from), opaque(*to));
+                        let direction = [x, y];
+                        (
+                            &self.gradient,
+                            Quad {
+                                color,
+                                second,
+                                direction,
+                                ..whole
+                            },
+                        )
+                    }
+                    Background::Waves(number) => (&self.waves, waves(*number, canvas)),
+                    Background::Image(_) => unreachable!("handled above"),
+                };
+                let levels = size.0.max(size.1).ilog2() as usize + 1;
+                let target = new_texture(&self.device, size, levels, MTLStorageMode::Private)?;
+                draw_into(commands, &target, pipeline, &quad, &[])?;
+                target
+            }
+        };
+        let blur = self.scene.blur.clamp(0.0, 1.0);
+        if blur == 0.0 {
+            return Ok(sharp);
+        }
+        make_smaller_versions(commands, &sharp);
+        let target = new_texture(&self.device, size, 1, MTLStorageMode::Private)?;
+        let quad = Quad {
+            softness: blur * BLUR * canvas[0].min(canvas[1]),
+            ..whole
+        };
+        draw_into(commands, &target, &self.blurred, &quad, &[&sharp])?;
+        Ok(target)
+    }
+
+    /// How many points of the screen the picture is wide.
+    fn points(&self) -> f64 {
+        (self.log.width * f64::from(self.scene.crop[2])).max(1.0)
+    }
+
+    fn shape(&self, time: f64) -> &str {
+        if self.scene.pointer.is_always_arrow {
+            "arrow"
+        } else {
+            self.log.shape(time)
+        }
+    }
+
+    /// Where the screen is on the canvas. It gets larger than the canvas while zoomed in.
+    fn screen_area(&self, canvas: [f32; 2], size: [f32; 2], view: View) -> [f32; 4] {
+        let space = self.scene.padding.clamp(0.0, 0.45) * canvas[0].min(canvas[1]);
+        let room = canvas.map(|side| side - 2.0 * space);
+        let scale = (room[0] / size[0]).min(room[1] / size[1]) * view.scale;
+        let [w, h] = size.map(|side| side * scale);
+        [
+            canvas[0] / 2.0 - view.center[0] * w,
+            canvas[1] / 2.0 - view.center[1] * h,
+            w,
+            h,
+        ]
+    }
+
+    fn draw_screen(
+        &self,
+        encoder: &Encoder,
+        canvas: [f32; 2],
+        area: [f32; 4],
+        view: View,
+        planes: &Planes,
+    ) {
+        let quad = Quad {
+            area,
+            source: self.scene.crop,
+            canvas,
+            radius: self.scene.corner_radius.clamp(0.0, 0.5) * area[2].min(area[3]),
+            opacity: 1.0,
+            kind: planes.matrix,
+            grow: 1.0,
+            ..Quad::default()
+        };
+        self.draw_shadow(encoder, &quad, self.scene.shadow, view.scale);
+        draw(encoder, &self.video, &quad, &planes.textures().each_ref());
+    }
+
+    fn draw_shadow(&self, encoder: &Encoder, quad: &Quad, strength: f32, scale: f32) {
+        if strength > 0.0 {
+            let grow = SHADOW * quad.canvas[0].min(quad.canvas[1]) * scale;
+            let mut shadow = Quad {
+                grow,
+                opacity: strength,
+                ..*quad
+            };
+            // Light comes from above.
+            shadow.area[1] += grow / 4.0;
+            draw(encoder, &self.shadow, &shadow, &[]);
+        }
+    }
+
+    fn shows_pointer(&self) -> bool {
+        self.scene.pointer.is_shown && !self.log.is_fixed
+    }
+
+    fn draw_pointer(
+        &self,
+        encoder: &Encoder,
+        canvas: [f32; 2],
+        area: [f32; 4],
+        view: View,
+        time: f64,
+    ) {
+        let pointer = &self.scene.pointer;
+        if !self.shows_pointer() {
+            return;
+        }
+        let is_inside = |at: [f32; 2]| at.iter().all(|at| (0.0..=1.0).contains(at));
+        let place = |at: [f32; 2]| [area[0] + at[0] * area[2], area[1] + at[1] * area[3]];
+        let mut unit = area[2] / self.points() as f32;
+        if pointer.keeps_size {
+            unit /= view.scale;
+        }
+        let circle = |at: [f32; 2], side: f32, kind: f32, color: Color, opacity: f32, radius| {
+            let [r, g, b] = color;
+            let [x, y] = place(at);
+            let quad = Quad {
+                area: [x - side / 2.0, y - side / 2.0, side, side],
+                color: [r, g, b, 1.0],
+                canvas,
+                radius,
+                opacity,
+                kind,
+                ..Quad::default()
+            };
+            draw(encoder, &self.click, &quad, &[]);
+        };
+        let effect = match pointer.click {
+            ClickEffect::None => None,
+            ClickEffect::Ripple => Some(0.0),
+            ClickEffect::Pulse => Some(1.0),
+            ClickEffect::Burst => Some(2.0),
+        };
+        let click = self.motion.click(time).filter(|click| click.age < CLICK);
+        if let (Some(kind), Some(click)) = (effect, click.filter(|c| is_inside(c.point))) {
+            let side = CLICK_SIZE * pointer.click_size * unit;
+            let done = (click.age / CLICK) as f32;
+            circle(click.point, side, kind, pointer.click_color, 1.0, done);
+        }
+        let spot = self.motion.spot(time);
+        let Some(spot) = spot.filter(|spot| spot.opacity > 0.0 && is_inside(spot.point)) else {
+            return;
+        };
+        if pointer.has_halo {
+            let side = CLICK_SIZE * unit;
+            circle(spot.point, side, 3.0, HALO, spot.opacity, 0.0);
+        }
+        let Some(Some(image)) = self.pointers.get(self.shape(time)) else {
+            return;
+        };
+        let press = 1.0 - POINTER_PRESS * pointer.press * self.motion.press(time);
+        let size = image.size.map(|side| side * unit * pointer.size * press);
+        let pivot = place(spot.point);
+        let quad = Quad {
+            area: [
+                pivot[0] - image.tip[0] * size[0],
+                pivot[1] - image.tip[1] * size[1],
+                size[0],
+                size[1],
+            ],
+            canvas,
+            opacity: spot.opacity,
+            angle: (spot.speed * LEAN_SPEED).clamp(-LEAN, LEAN) * pointer.sway,
+            pivot,
+            ..whole(canvas)
+        };
+        draw(encoder, &self.sprite, &quad, &[&image.texture]);
+    }
+
+    fn draw_facecam(
+        &self,
+        encoder: &Encoder,
+        canvas: [f32; 2],
+        view: View,
+        planes: &Planes,
+        picture: [f32; 2],
+    ) {
+        let facecam = &self.scene.facecam;
+        let short = canvas[0].min(canvas[1]);
+        let mut width = facecam.size.clamp(0.05, 1.0) * short;
+        if facecam.shrinks_with_zoom {
+            width *= 1.0 - FACECAM_SHRINK * (view.scale - 1.0).clamp(0.0, 1.0);
+        }
+        let ratio = facecam.ratio.clamp(0.3, 2.0);
+        let size = [width, width * ratio];
+        let margin = facecam.margin.clamp(0.0, 0.3) * short;
+        let place = |i: usize| {
+            let room = canvas[i] - size[i] - 2.0 * margin;
+            margin + room * facecam.place[i].clamp(0.0, 1.0)
+        };
+        // As much as possible of the middle of the picture, in the shape of the area.
+        let fit = (picture[0] / size[0]).min(picture[1] / size[1]);
+        let part = [size[0] * fit / picture[0], size[1] * fit / picture[1]];
+        let mut source = [
+            (1.0 - part[0]) / 2.0,
+            (1.0 - part[1]) / 2.0,
+            part[0],
+            part[1],
+        ];
+        if facecam.is_mirrored {
+            source[0] += source[2];
+            source[2] = -source[2];
+        }
+        let shorter = size[0].min(size[1]);
+        let softness = facecam.softness.clamp(0.0, 1.0);
+        let quad = Quad {
+            area: [place(0), place(1), size[0], size[1]],
+            source,
+            canvas,
+            radius: facecam.roundness.clamp(0.0, 1.0) * shorter / 2.0,
+            opacity: 1.0,
+            kind: planes.matrix,
+            grow: 1.0,
+            softness: softness * shorter / 3.0,
+            ..Quad::default()
+        };
+        // A soft edge has nothing that could throw a shadow.
+        self.draw_shadow(
+            encoder,
+            &quad,
+            facecam.shadow * (1.0 - 4.0 * softness).max(0.0),
+            0.5,
+        );
+        draw(encoder, &self.video, &quad, &planes.textures().each_ref());
+    }
+
+    fn draw_caption(&self, encoder: &Encoder, canvas: [f32; 2], time: f64) {
+        let Some((number, _, texture, [w, h])) = &self.caption else {
+            return;
+        };
+        let start = self.scene.captions.get(*number).map_or(0.0, |c| c.start);
+        let quad = Quad {
+            // On whole pixels, which keeps the text sharp.
+            area: [
+                ((canvas[0] - w) / 2.0).round(),
+                ((canvas[1] - h) * self.scene.caption_look.place.clamp(0.0, 1.0)).round(),
+                *w,
+                *h,
+            ],
+            opacity: ((time - start) / FADE).clamp(0.0, 1.0) as f32,
+            ..whole(canvas)
+        };
+        draw(encoder, &self.sprite, &quad, &[texture]);
+    }
+
+    /// The brightness and color of a video frame, without copying them.
+    fn planes(&self, picture: &CVPixelBuffer) -> Result<Planes, Reason> {
+        Ok(Planes {
+            luma: self.texture(picture, 0, MTLPixelFormat::R8Unorm)?,
+            chroma: self.texture(picture, 1, MTLPixelFormat::RG8Unorm)?,
+            matrix: if is_rec_601(picture) { 1.0 } else { 0.0 },
+        })
+    }
+
+    fn texture(
+        &self,
+        picture: &CVPixelBuffer,
+        plane: usize,
+        format: MTLPixelFormat,
+    ) -> Result<CFRetained<CVMetalTexture>, Reason> {
+        let (width, height) = if CVPixelBufferIsPlanar(picture) {
+            (
+                CVPixelBufferGetWidthOfPlane(picture, plane),
+                CVPixelBufferGetHeightOfPlane(picture, plane),
+            )
+        } else {
+            (
+                CVPixelBufferGetWidth(picture),
+                CVPixelBufferGetHeight(picture),
+            )
+        };
+        let mut texture = ptr::null_mut();
+        // SAFETY: the size and format are those of the plane, and the result is ours to release.
+        unsafe {
+            CVMetalTextureCache::create_texture_from_image(
+                None,
+                &self.cache,
+                picture,
+                None,
+                format,
+                width,
+                height,
+                plane,
+                NonNull::from(&mut texture),
+            );
+            let texture = NonNull::new(texture).ok_or("a video frame cannot be drawn")?;
+            Ok(CFRetained::from_raw(texture))
+        }
+    }
+}
+
+/// A frame that the graphics processor is still working on.
+pub struct Drawing {
+    commands: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    /// Core Video may reuse the memory of a video frame as soon as its texture is gone.
+    textures: Vec<CFRetained<CVMetalTexture>>,
+}
+
+impl Drawing {
+    /// Waits until the frame is complete.
+    pub fn finish(self) -> Result<(), Reason> {
+        self.commands.waitUntilCompleted();
+        drop(self.textures);
+        match self.commands.error() {
+            Some(error) => Err(error.localizedDescription().to_string()),
+            None => Ok(()),
+        }
+    }
+}
+
+struct Planes {
+    luma: CFRetained<CVMetalTexture>,
+    chroma: CFRetained<CVMetalTexture>,
+    matrix: f32,
+}
+
+impl Planes {
+    fn textures(&self) -> [Texture; 2] {
+        [&self.luma, &self.chroma]
+            .map(|plane| CVMetalTextureGetTexture(plane).expect("just created from a texture"))
+    }
+}
+
+/// A rectangle that covers the whole canvas and shows a whole picture.
+fn whole(canvas: [f32; 2]) -> Quad {
+    Quad {
+        area: [0.0, 0.0, canvas[0], canvas[1]],
+        source: [0.0, 0.0, 1.0, 1.0],
+        canvas,
+        opacity: 1.0,
+        ..Quad::default()
+    }
+}
+
+/// Our wallpaper with this number.
+fn waves(number: usize, canvas: [f32; 2]) -> Quad {
+    let number = number % WAVES.len();
+    let [color, second, third] = WAVES[number].map(|[r, g, b]| [r, g, b, 1.0]);
+    Quad {
+        color,
+        second,
+        third,
+        kind: number as f32,
+        ..whole(canvas)
+    }
+}
+
+/// A picture to draw into, with room for `levels` smaller versions.
+fn new_texture(
+    device: &Device,
+    (width, height): (usize, usize),
+    levels: usize,
+    storage: MTLStorageMode,
+) -> Result<Texture, Reason> {
+    // SAFETY: a size that is not zero.
+    let settings = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            MTLPixelFormat::BGRA8Unorm,
+            width,
+            height,
+            false,
+        )
+    };
+    // SAFETY: no more levels than the size allows.
+    unsafe { settings.setMipmapLevelCount(levels) };
+    settings.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+    settings.setStorageMode(storage);
+    let texture = device.newTextureWithDescriptor(&settings);
+    texture.ok_or_else(|| "Metal is out of memory".into())
+}
+
+fn make_smaller_versions(commands: &ProtocolObject<dyn MTLCommandBuffer>, texture: &Texture) {
+    if texture.mipmapLevelCount() > 1
+        && let Some(encoder) = commands.blitCommandEncoder()
+    {
+        encoder.generateMipmapsForTexture(texture);
+        encoder.endEncoding();
+    }
+}
+
+/// Fills `target` with a single rectangle.
+fn draw_into(
+    commands: &ProtocolObject<dyn MTLCommandBuffer>,
+    target: &ProtocolObject<dyn MTLTexture>,
+    pipeline: &Pipeline,
+    quad: &Quad,
+    textures: &[&Texture],
+) -> Result<(), Reason> {
+    let encoder = commands
+        .renderCommandEncoderWithDescriptor(&pass(target))
+        .ok_or("Metal is out of memory")?;
+    draw(&encoder, pipeline, quad, textures);
+    encoder.endEncoding();
+    Ok(())
+}
+
+/// Draws over all of `target`.
+fn pass(target: &ProtocolObject<dyn MTLTexture>) -> Retained<MTLRenderPassDescriptor> {
+    let pass = MTLRenderPassDescriptor::new();
+    // SAFETY: the first attachment always exists.
+    let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+    attachment.setTexture(Some(target));
+    attachment.setLoadAction(MTLLoadAction::DontCare);
+    attachment.setStoreAction(MTLStoreAction::Store);
+    pass
+}
+
+fn picture_size(picture: &CVPixelBuffer) -> [f32; 2] {
+    [
+        CVPixelBufferGetWidth(picture) as f32,
+        CVPixelBufferGetHeight(picture) as f32,
+    ]
+}
+
+fn is_rec_601(picture: &CVPixelBuffer) -> bool {
+    // SAFETY: both keys are constants, and a missing value is fine.
+    unsafe {
+        let matrix = picture.attachment(kCVImageBufferYCbCrMatrixKey, ptr::null_mut());
+        let matrix = matrix.and_then(|matrix| matrix.downcast::<CFString>().ok());
+        matrix.is_some_and(|matrix| *matrix == *kCVImageBufferYCbCrMatrix_ITU_R_601_4)
+    }
+}
+
+fn texture_cache(device: &Device) -> Result<CFRetained<CVMetalTextureCache>, Reason> {
+    let mut cache = ptr::null_mut();
+    // SAFETY: the result is ours to release.
+    unsafe {
+        CVMetalTextureCache::create(None, None, device, None, NonNull::from(&mut cache));
+        let cache = NonNull::new(cache).ok_or("Metal is out of memory")?;
+        Ok(CFRetained::from_raw(cache))
+    }
+}
+
+fn pipeline(
+    device: &Device,
+    library: &ProtocolObject<dyn MTLLibrary>,
+    name: &str,
+) -> Result<Pipeline, Reason> {
+    let function = |name: &str| library.newFunctionWithName(&NSString::from_str(name));
+    let settings = MTLRenderPipelineDescriptor::new();
+    settings.setVertexFunction(function("corner_of").as_deref());
+    settings.setFragmentFunction(function(name).as_deref());
+    // SAFETY: the first attachment always exists.
+    let target = unsafe { settings.colorAttachments().objectAtIndexedSubscript(0) };
+    target.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+    target.setBlendingEnabled(true);
+    target.setSourceRGBBlendFactor(MTLBlendFactor::One);
+    target.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+    target.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+    target.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+    device
+        .newRenderPipelineStateWithDescriptor_error(&settings)
+        .map_err(|error| error.localizedDescription().to_string())
+}
+
+fn draw(encoder: &Encoder, pipeline: &Pipeline, quad: &Quad, textures: &[&Texture]) {
+    let bytes = NonNull::from(quad).cast::<c_void>();
+    let length = size_of::<Quad>();
+    encoder.setRenderPipelineState(pipeline);
+    // SAFETY: `Quad` is what the shader expects, and Metal copies it right away.
+    unsafe {
+        encoder.setVertexBytes_length_atIndex(bytes, length, 0);
+        encoder.setFragmentBytes_length_atIndex(bytes, length, 0);
+        for (i, texture) in textures.iter().enumerate() {
+            encoder.setFragmentTexture_atIndex(Some(texture), i);
+        }
+        encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4);
+    }
+}
+
+/// Loads what belongs to `video` and gets everything ready to draw it.
+pub fn open(video: &Path, scene: Scene, length: f64, size: (u32, u32)) -> Result<Renderer, Reason> {
+    let log =
+        Log::read(video).map_err(|error| format!("the pointer log cannot be read: {error}"))?;
+    Renderer::new(scene, log, length, size)
+}

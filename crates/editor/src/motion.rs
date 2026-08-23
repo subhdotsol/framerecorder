@@ -1,0 +1,389 @@
+//! Movement: automatic zooms, the camera that carries them out, and a calm pointer.
+//!
+//! Everything is worked out once, before the first frame. A frame then only looks up its place, so
+//! the preview and the exported file always agree, whichever frame is asked for first.
+
+use crate::log::Log;
+use crate::scene::{Focus, Point, Pointer, Zoom};
+
+/// Steps per second.
+const RATE: f64 = 60.0;
+
+/// Clicks this close together belong to one zoom.
+const GROUP_GAP: f64 = 2.5;
+const LEAD_IN: f64 = 1.0;
+const HOLD: f64 = 1.5;
+/// Zooms with less between them become one, instead of zooming out and right in again.
+const MIN_GAP: f64 = 1.0;
+/// The last click is usually the one that stopped the recording.
+const END: f64 = 0.7;
+const LEVEL: f32 = 1.8;
+
+/// How quickly the camera moves, in 1/s. It never overshoots.
+const ZOOM_SPEED: f32 = 7.0;
+const PAN_SPEED: f32 = 5.0;
+/// The pointer moves the camera when it is closer than this to the edge of the picture.
+const SAFE_ZONE: f32 = 0.25;
+
+/// Seconds that `smoothing: 1` averages over.
+const SMOOTHING: f64 = 0.15;
+/// The pointer was still, and did not move slowly, if nothing was logged for this long.
+const STILL: f64 = 0.05;
+const IDLE: f64 = 2.0;
+const FADE_OUT: f64 = 0.3;
+const FADE_IN: f64 = 0.15;
+const PRESS: f64 = 0.23;
+
+/// Zooms for the places where something was clicked.
+pub fn suggest_zooms(log: &Log, length: f64) -> Vec<Zoom> {
+    let is_inside = |[x, y]: Point| (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y);
+    let clicks = log.clicks.iter().filter(|(t, _)| *t < length - END);
+    let clicks = clicks.filter(|(_, point)| is_inside(*point));
+    let mut zooms: Vec<Zoom> = Vec::new();
+    for (t, _) in clicks {
+        let (start, end) = ((t - LEAD_IN).max(0.0), (t + HOLD).min(length));
+        match zooms.last_mut() {
+            Some(last) if t - (last.end - HOLD) <= GROUP_GAP || start - last.end < MIN_GAP => {
+                last.end = end;
+            }
+            _ => zooms.push(Zoom {
+                start,
+                end,
+                level: LEVEL,
+                focus: Focus::Pointer,
+            }),
+        }
+    }
+    zooms
+}
+
+/// What the camera sees: `scale` times larger, around `center`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct View {
+    pub center: Point,
+    pub scale: f32,
+}
+
+/// The pointer in one frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spot {
+    pub point: Point,
+    pub opacity: f32,
+    /// Movement to the right, in widths of the picture per second.
+    pub speed: f32,
+}
+
+/// A click that can still be seen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Press {
+    pub point: Point,
+    /// Seconds since the click.
+    pub age: f64,
+}
+
+pub struct Motion {
+    /// One for each step.
+    views: Vec<View>,
+    spots: Vec<Spot>,
+    clicks: Vec<(f64, Point)>,
+}
+
+impl Motion {
+    /// Points are in the part of the picture that `crop` leaves.
+    pub fn new(
+        log: &Log,
+        pointer: &Pointer,
+        zooms: &[Zoom],
+        [left, top, width, height]: [f32; 4],
+        length: f64,
+    ) -> Self {
+        let steps = (length * RATE).ceil() as usize + 1;
+        let place = |[x, y]: Point| [(x - left) / width, (y - top) / height];
+        let mut spots = spots(log, pointer, steps);
+        for spot in &mut spots {
+            spot.point = place(spot.point);
+        }
+        lean(&mut spots);
+        Self {
+            views: views(&spots, zooms, steps),
+            spots,
+            clicks: log.clicks.iter().map(|(t, at)| (*t, place(*at))).collect(),
+        }
+    }
+
+    pub fn view(&self, time: f64) -> View {
+        let (a, b, part) = between(&self.views, time);
+        View {
+            center: mix(a.center, b.center, part),
+            scale: a.scale + (b.scale - a.scale) * part,
+        }
+    }
+
+    /// Nothing if the video has no pointer log.
+    pub fn spot(&self, time: f64) -> Option<Spot> {
+        if self.spots.is_empty() {
+            return None;
+        }
+        let (a, b, part) = between(&self.spots, time);
+        Some(Spot {
+            point: mix(a.point, b.point, part),
+            opacity: a.opacity + (b.opacity - a.opacity) * part,
+            speed: a.speed + (b.speed - a.speed) * part,
+        })
+    }
+
+    /// The last click before `time`.
+    pub fn click(&self, time: f64) -> Option<Press> {
+        let next = self.clicks.partition_point(|(t, _)| *t <= time);
+        let (t, point) = self.clicks[next.checked_sub(1)?];
+        Some(Press {
+            point,
+            age: time - t,
+        })
+    }
+
+    /// How far the pointer is pressed down, from 0 to 1.
+    pub fn press(&self, time: f64) -> f32 {
+        let part = self.click(time).map_or(1.0, |click| click.age / PRESS);
+        if part < 1.0 {
+            (part * std::f64::consts::PI).sin() as f32
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Works out how fast the pointer moves, over a short time so that it does not tremble.
+fn lean(spots: &mut [Spot]) {
+    const REACH: usize = 6;
+    let xs: Vec<f32> = spots.iter().map(|spot| spot.point[0]).collect();
+    for (i, spot) in spots.iter_mut().enumerate() {
+        let (from, to) = (i.saturating_sub(REACH), (i + REACH).min(xs.len() - 1));
+        let seconds = (to - from) as f32 / RATE as f32;
+        spot.speed = if seconds > 0.0 {
+            (xs[to] - xs[from]) / seconds
+        } else {
+            0.0
+        };
+    }
+}
+
+/// The steps before and after `time`, and how far it is between them.
+fn between<T: Copy>(steps: &[T], time: f64) -> (T, T, f32) {
+    let at = (time * RATE).clamp(0.0, (steps.len() - 1) as f64);
+    let first = at as usize;
+    let second = (first + 1).min(steps.len() - 1);
+    (steps[first], steps[second], at.fract() as f32)
+}
+
+fn mix(a: Point, b: Point, part: f32) -> Point {
+    [a[0] + (b[0] - a[0]) * part, a[1] + (b[1] - a[1]) * part]
+}
+
+fn spots(log: &Log, pointer: &Pointer, steps: usize) -> Vec<Spot> {
+    let Some(first) = log.moves.first() else {
+        return Vec::new();
+    };
+    let mut next = 0;
+    let mut spots: Vec<_> = (0..steps)
+        .map(|step| {
+            let time = step as f64 / RATE;
+            while log.moves.get(next).is_some_and(|(t, _)| *t <= time) {
+                next += 1;
+            }
+            let (t, point) = next.checked_sub(1).map_or(*first, |last| log.moves[last]);
+            let after = log.moves.get(next);
+            let point = match after {
+                Some((after, to)) if after - t < STILL && time > t => {
+                    mix(point, *to, ((time - t) / (after - t)) as f32)
+                }
+                _ => point,
+            };
+            let opacity = if pointer.hides_when_idle {
+                let fading = 1.0 - (time - t - IDLE) / FADE_OUT;
+                let returning = after.map_or(0.0, |(after, _)| 1.0 - (after - time) / FADE_IN);
+                fading.max(returning).clamp(0.0, 1.0) as f32
+            } else {
+                1.0
+            };
+            Spot {
+                point,
+                opacity,
+                speed: 0.0,
+            }
+        })
+        .collect();
+
+    // Forwards and then backwards, so that the pointer is not late.
+    let seconds = f64::from(pointer.smoothing) * SMOOTHING;
+    if seconds > 0.0 {
+        let part = (1.0 - (-1.0 / (seconds * RATE)).exp()) as f32;
+        let recorded: Vec<_> = spots.iter().map(|spot| spot.point).collect();
+        for i in 1..steps {
+            spots[i].point = mix(spots[i - 1].point, spots[i].point, part);
+        }
+        for i in (0..steps - 1).rev() {
+            spots[i].point = mix(spots[i + 1].point, spots[i].point, part);
+        }
+        // It has to be exactly on what it clicks.
+        for (t, _) in &log.clicks {
+            let reach = 2.0 * seconds;
+            let from = ((t - reach) * RATE).max(0.0).ceil() as usize;
+            let to = (((t + reach) * RATE).max(0.0) as usize + 1).min(steps);
+            for i in from..to {
+                let distance = ((i as f64 / RATE - t).abs() / reach).min(1.0) as f32;
+                let part = (1.0 - distance) * (1.0 - distance) * (1.0 + 2.0 * distance);
+                spots[i].point = mix(spots[i].point, recorded[i], part);
+            }
+        }
+    }
+    spots
+}
+
+/// A value that follows a target smoothly and stops there without overshooting.
+#[derive(Clone, Copy)]
+struct Follower {
+    value: f32,
+    speed: f32,
+}
+
+impl Follower {
+    fn step(&mut self, target: f32, quickness: f32) -> f32 {
+        // A critically damped spring, solved exactly for one step.
+        let time = 1.0 / RATE as f32;
+        let distance = self.value - target;
+        let push = (self.speed + quickness * distance) * time;
+        let decay = (-quickness * time).exp();
+        self.value = target + (distance + push) * decay;
+        self.speed = (self.speed - quickness * push) * decay;
+        self.value
+    }
+}
+
+fn views(spots: &[Spot], zooms: &[Zoom], steps: usize) -> Vec<View> {
+    let still = |value| Follower { value, speed: 0.0 };
+    let (mut x, mut y, mut scale) = (still(0.5), still(0.5), still(1.0));
+    let mut target = [0.5, 0.5];
+    let mut current: Option<usize> = None;
+    (0..steps)
+        .map(|step| {
+            let time = step as f64 / RATE;
+            let zoom = zooms.iter().position(|z| z.start <= time && time < z.end);
+            let level = zoom.map_or(1.0, |i| zooms[i].level.max(1.0));
+            match zoom.map(|i| zooms[i].focus) {
+                Some(Focus::Point(point)) => target = point,
+                Some(Focus::Pointer) => {
+                    if let Some(spot) = spots.get(step) {
+                        // A new zoom looks right at the pointer. Later it may move around in the
+                        // middle, which keeps the picture calm.
+                        let room = if zoom == current {
+                            (0.5 - SAFE_ZONE) / level
+                        } else {
+                            0.0
+                        };
+                        for (target, at) in target.iter_mut().zip(spot.point) {
+                            *target = target.clamp(at - room, at + room);
+                        }
+                    }
+                }
+                None => {}
+            }
+            current = zoom;
+            let scale = scale.step(level, ZOOM_SPEED).max(1.0);
+            // Never looks past the edge of the screen.
+            let edge = 0.5 / level;
+            let center = [
+                x.step(target[0].clamp(edge, 1.0 - edge), PAN_SPEED),
+                y.step(target[1].clamp(edge, 1.0 - edge), PAN_SPEED),
+            ];
+            let edge = 0.5 / scale;
+            View {
+                center: center.map(|at| at.clamp(edge, 1.0 - edge)),
+                scale,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WHOLE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+
+    fn log(clicks: &[f64]) -> Log {
+        Log {
+            moves: vec![(0.0, [0.5, 0.5])],
+            clicks: clicks.iter().map(|t| (*t, [0.9, 0.1])).collect(),
+            shapes: Vec::new(),
+            width: 1000.0,
+            is_fixed: false,
+        }
+    }
+
+    fn ranges(clicks: &[f64], length: f64) -> Vec<(f64, f64)> {
+        let zooms = suggest_zooms(&log(clicks), length);
+        zooms.iter().map(|zoom| (zoom.start, zoom.end)).collect()
+    }
+
+    #[test]
+    fn close_clicks_share_a_zoom() {
+        assert_eq!(ranges(&[3.0, 5.0, 12.0], 20.0), [(2.0, 6.5), (11.0, 13.5)]);
+        // Too little time to zoom out in between.
+        assert_eq!(ranges(&[3.0, 6.0], 20.0), [(2.0, 7.5)]);
+    }
+
+    #[test]
+    fn zooms_stay_in_the_video_and_ignore_the_stop_button() {
+        assert_eq!(ranges(&[0.2, 9.8], 10.0), [(0.0, 1.7)]);
+        assert!(ranges(&[0.1], 0.5).is_empty());
+        let mut outside = log(&[3.0]);
+        outside.clicks[0].1 = [1.2, 0.5];
+        assert!(suggest_zooms(&outside, 10.0).is_empty());
+    }
+
+    #[test]
+    fn the_camera_shows_the_pointer_but_never_past_the_edge() {
+        let mut log = log(&[]);
+        log.moves[0].1 = [0.98, 0.02];
+        let zoom = Zoom {
+            start: 1.0,
+            end: 4.0,
+            level: 2.0,
+            focus: Focus::Pointer,
+        };
+        let motion = Motion::new(&log, &Pointer::default(), &[zoom], WHOLE, 8.0);
+        assert_eq!(motion.view(0.5).scale, 1.0);
+        let view = motion.view(3.9);
+        assert!((view.scale - 2.0).abs() < 0.01, "{view:?}");
+        for step in 0..480 {
+            let View { center, scale } = motion.view(f64::from(step) / 60.0);
+            assert!(
+                center
+                    .iter()
+                    .all(|c| *c >= 0.499 / scale && *c <= 1.0 - 0.499 / scale)
+            );
+            assert!((1.0..=2.0).contains(&scale));
+        }
+        assert!((motion.view(8.0).scale - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_smooth_pointer_is_exact_when_it_clicks() {
+        let moves = (0..200).map(|i| (f64::from(i) * 0.01, [i as f32 / 200.0, 0.5]));
+        let log = Log {
+            moves: moves.collect(),
+            clicks: vec![(1.0, [0.5, 0.5])],
+            ..Log::default()
+        };
+        let motion = Motion::new(&log, &Pointer::default(), &[], WHOLE, 3.0);
+        let spot = motion.spot(1.0).unwrap();
+        assert!((spot.point[0] - 0.5).abs() < 0.001, "{spot:?}");
+        assert!(motion.press(1.1) > 0.9 && motion.press(0.9) == 0.0);
+        assert!(motion.click(0.9).is_none());
+
+        // The right half of the picture.
+        let motion = Motion::new(&log, &Pointer::default(), &[], [0.5, 0.0, 0.5, 1.0], 3.0);
+        assert!(motion.spot(1.0).unwrap().point[0].abs() < 0.002);
+    }
+}

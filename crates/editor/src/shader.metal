@@ -1,0 +1,173 @@
+// Everything in a frame is a rectangle on the canvas. All colors are premultiplied by opacity.
+#include <metal_stdlib>
+using namespace metal;
+
+struct Quad {
+    float4 area;    // Left, top, width and height on the canvas, in pixels.
+    float4 source;  // The part of the texture to show, from 0 to 1.
+    float4 color;
+    float4 second;
+    float4 third;
+    float2 canvas;
+    float radius;
+    float opacity;
+    float grow;     // How far the drawing reaches beyond the area, in pixels.
+    float kind;     // A number that means something else in each function.
+    float2 direction;
+    float softness; // How gradually the edge ends, in pixels.
+    float angle;    // Turns the area around `pivot`.
+    float2 pivot;
+};
+
+struct Pixel {
+    float4 position [[position]];
+    float2 at;      // The place in the area, from 0 to 1.
+};
+
+vertex Pixel corner_of(uint corner [[vertex_id]], constant Quad &q [[buffer(0)]]) {
+    float2 side = float2(corner & 1, corner >> 1);
+    float2 at = q.area.xy - q.grow + side * (q.area.zw + 2 * q.grow);
+    float2 part = (at - q.area.xy) / q.area.zw;
+    if (q.angle != 0) {
+        float2 d = at - q.pivot;
+        float s = sin(q.angle), c = cos(q.angle);
+        at = q.pivot + float2(d.x * c - d.y * s, d.x * s + d.y * c);
+    }
+    return {float4(at.x / q.canvas.x * 2 - 1, 1 - at.y / q.canvas.y * 2, 0, 1), part};
+}
+
+// How far `at` is outside of a rectangle with round corners. Negative inside.
+static float outside(float2 at, constant Quad &q) {
+    float2 half_size = q.area.zw / 2;
+    float2 d = abs(at - q.area.xy - half_size) - half_size + q.radius;
+    return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - q.radius;
+}
+
+// Hides the steps that a gradient has in 8 bits.
+static float noise(float2 at) {
+    return (fract(52.9829189 * fract(dot(at, float2(0.06711056, 0.00583715)))) - 0.5) / 255;
+}
+
+fragment float4 gradient(Pixel in [[stage_in]], constant Quad &q [[buffer(0)]]) {
+    float2 at = in.position.xy / q.canvas - 0.5;
+    float reach = (abs(q.direction.x) + abs(q.direction.y)) / 2;
+    float part = saturate(dot(at, q.direction) / reach / 2 + 0.5);
+    return float4(mix(q.color.rgb, q.second.rgb, part) + noise(in.position.xy), 1);
+}
+
+// Folds of silk in three colors, one behind the other. `kind` makes each picture different.
+fragment float4 waves(Pixel in [[stage_in]], constant Quad &q [[buffer(0)]]) {
+    float2 at = in.position.xy / q.canvas;
+    float x = at.x * q.canvas.x / q.canvas.y;
+    float seed = q.kind * 2.399;
+    float slope = 0.35 * sin(seed * 1.3);
+    float3 color = mix(q.color.rgb, q.second.rgb, saturate(at.y * 0.9 + 0.25 * sin(x * 1.4 + seed)));
+    const int folds = 6;
+    for (int i = 0; i < folds; i++) {
+        float n = i;
+        float part = n / (folds - 1);
+        float crest = 0.12 + 0.155 * n + slope * (x - 0.9)
+            + 0.13 * sin(x * (1.1 + 0.23 * n) + seed + n * 1.7)
+            + 0.045 * sin(x * (2.7 + 0.31 * n) - seed * 0.7 + n * 2.9);
+        float below = at.y - crest;
+        float3 fold = part < 0.5 ? mix(q.color.rgb, q.second.rgb, part * 2)
+                                 : mix(q.second.rgb, q.third.rgb, part * 2 - 1);
+        // Light on the crest, and shade towards the next fold.
+        fold *= 0.86 + 0.34 * exp(-max(below, 0.0) * 9.0);
+        fold += 0.10 * exp(-max(below, 0.0) * 38.0);
+        // A soft shadow on what is behind.
+        color *= 1 - 0.22 * exp(-max(-below, 0.0) * 22.0) * step(below, 0.0);
+        color = mix(color, fold, smoothstep(-0.0012, 0.0012, below));
+    }
+    return float4(saturate(color) + noise(in.position.xy), 1);
+}
+
+// Averages a wide area. `softness` is its radius in pixels.
+fragment float4 blurred(Pixel in [[stage_in]], constant Quad &q [[buffer(0)]],
+                        texture2d<float> image [[texture(0)]]) {
+    constexpr sampler smooth(filter::linear, mip_filter::linear, address::clamp_to_edge);
+    if (q.softness < 0.5) {
+        return image.sample(smooth, in.at);
+    }
+    const int taps = 48;
+    // Smaller versions of the picture fill the gaps between the places that are read.
+    float lod = max(0.0, log2(q.softness / 3.2));
+    float3 sum = 0;
+    float weight = 0;
+    for (int i = 0; i < taps; i++) {
+        float r = sqrt((i + 0.5) / taps);
+        float turn = i * 2.39996;
+        float w = exp(-2.0 * r * r);
+        float2 step = float2(cos(turn), sin(turn)) * r * q.softness / q.canvas;
+        sum += image.sample(smooth, in.at + step, level(lod)).rgb * w;
+        weight += w;
+    }
+    return float4(sum / weight + noise(in.position.xy), 1);
+}
+
+fragment float4 shadow(Pixel in [[stage_in]], constant Quad &q [[buffer(0)]]) {
+    float part = saturate(1 - outside(in.position.xy, q) / q.grow);
+    return float4(0, 0, 0, part * part * (3 - 2 * part) * part * q.opacity);
+}
+
+fragment float4 sprite(Pixel in [[stage_in]], constant Quad &q [[buffer(0)]],
+                       texture2d<float> image [[texture(0)]]) {
+    constexpr sampler smooth(filter::linear, mip_filter::linear, address::clamp_to_edge);
+    return image.sample(smooth, q.source.xy + in.at * q.source.zw) * q.opacity;
+}
+
+// What a click looks like. `radius` is how far it has got, from 0 to 1.
+fragment float4 click(Pixel in [[stage_in]], constant Quad &q [[buffer(0)]]) {
+    float2 at = in.at * 2 - 1;
+    float r = length(at);
+    float pixel = 2 / q.area.z;
+    float done = q.radius, left = 1 - done;
+    float cover = 0;
+    if (q.kind == 0) {          // A ring that gets larger and thinner.
+        float size = 0.15 + 0.8 * (1 - left * left * left);
+        float wide = 0.03 + 0.11 * left;
+        cover = smoothstep(wide + pixel, wide - pixel, abs(r - size)) * left;
+        cover = max(cover, 0.25 * left * smoothstep(size, size - pixel * 2, r));
+    } else if (q.kind == 1) {   // A disc that fades away.
+        float size = 0.35 + 0.5 * (1 - left * left);
+        cover = 0.55 * left * smoothstep(size + pixel, size - pixel, r);
+    } else if (q.kind == 2) {   // Lines in all directions.
+        float turn = atan2(at.y, at.x) / (2 * M_PI_F) * 10;
+        float side = abs(fract(turn) - 0.5) / 10 * 2 * M_PI_F * r;
+        float from = 0.25 + 0.55 * (1 - left * left), to = from + 0.24 * left;
+        cover = smoothstep(0.035 + pixel, 0.035 - pixel, abs(side - 0) )
+            * smoothstep(from - pixel, from + pixel, r) * smoothstep(to + pixel, to - pixel, r);
+        cover *= saturate(left * 2);
+    } else {                    // A soft light.
+        cover = 0.38 * smoothstep(1.0, 0.55, r);
+    }
+    return float4(q.color.rgb, 1) * cover * q.opacity;
+}
+
+fragment float4 video(Pixel in [[stage_in]], constant Quad &q [[buffer(0)]],
+                      texture2d<float> luma [[texture(0)]],
+                      texture2d<float> chroma [[texture(1)]]) {
+    constexpr sampler smooth(filter::linear, address::clamp_to_edge);
+    float distance = outside(in.position.xy, q);
+    float cover = q.softness > 1 ? smoothstep(0.0, -q.softness, distance) : saturate(0.5 - distance);
+    if (cover == 0) {
+        discard_fragment();
+    }
+    float2 at = q.source.xy + (in.position.xy - q.area.xy) / q.area.zw * q.source.zw;
+    float2 size = float2(luma.get_width(), luma.get_height());
+    // A smaller picture averages four places. One would skip lines, and small text would flicker.
+    float2 pixel = abs(q.source.zw) / q.area.zw;
+    float2 step = select(float2(0), pixel / 4, pixel * size > 1.0);
+    float y = 0;
+    for (int i = 0; i < 4; i++) {
+        y += luma.sample(smooth, at + step * float2(i & 1 ? 1 : -1, i & 2 ? 1 : -1)).r / 4;
+    }
+    float2 c = chroma.sample(smooth, at).rg - 128.0 / 255;
+    y = (y * 255 - 16) / 219;
+    c *= 255.0 / 224;
+    // 1 for Rec. 601 video, 0 for Rec. 709.
+    float3 rgb = q.kind == 1
+        ? float3(y + 1.402 * c.y, y - 0.344136 * c.x - 0.714136 * c.y, y + 1.772 * c.x)
+        : float3(y + 1.5748 * c.y, y - 0.187324 * c.x - 0.468124 * c.y, y + 1.8556 * c.x);
+    return float4(saturate(rgb), 1) * cover * q.opacity;
+}

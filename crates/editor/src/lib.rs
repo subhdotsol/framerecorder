@@ -1,1 +1,13 @@
-//! The timeline, the renderer shared by preview and export, and export itself.
+//! Turns a recording into a finished video: background, zooms, pointer, facecam and captions.
+
+pub mod captions;
+pub mod cuts;
+pub mod export;
+mod gif;
+pub mod log;
+pub mod motion;
+mod paint;
+pub mod preview;
+pub mod render;
+pub mod samples;
+pub mod scene;
