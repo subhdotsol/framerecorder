@@ -9,12 +9,20 @@ publish.workspace = true
 [dependencies]
 # Already used by screencapturekit. Needed directly for display modes.
 apple-cf = "=0.12.0"
+block2 = "0.6"
 # Free disk space.
 libc = { version = "0.2", default-features = false }
+# `exception`: AVAssetWriter throws when a file fails between our check and our write.
+objc2 = { version = "=0.6.5", default-features = false, features = ["std", "exception"] }
 # The system cursor's shape, for the cursor log.
-objc2 = { version = "=0.6.5", default-features = false, features = ["std"] }
-objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSCursor", "NSImage"] }
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSData"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSCursor", "NSGraphicsContext", "NSImage", "NSImageRep", "objc2-core-graphics"] }
+# Writes the video file.
+objc2-av-foundation = { version = "=0.3.2", default-features = false, features = ["std", "AVAssetWriter", "AVAssetWriterInput", "AVMediaFormat", "AVVideoSettings", "block2", "objc2-core-media", "objc2-core-video"] }
+objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std", "CFString"] }
+objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["std", "CGBitmapContext", "CGContext", "CGImage"] }
+objc2-core-media = { version = "=0.3.2", default-features = false, features = ["std", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime", "objc2-core-video"] }
+objc2-core-video = { version = "=0.3.2", default-features = false, features = ["std", "CVBuffer", "CVImageBuffer", "CVPixelBuffer"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSDictionary", "NSError", "NSString", "NSURL", "NSValue"] }
 screencapturekit = { version = "=12.0.2", features = ["macos_15_0"] }
 
 [dev-dependencies]

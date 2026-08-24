@@ -1,38 +1,42 @@
-//! Recording to a file. macOS encodes and writes the video, so no pixels pass through our code.
+//! Recording to a file. A supervisor thread keeps the capture alive and finishes the file.
 
 use std::ffi::CString;
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use screencapturekit::prelude::{SCContentFilter, SCStream};
-use screencapturekit::recording_output::{
-    RecordingCallbacks, SCRecordingOutput, SCRecordingOutputCodec, SCRecordingOutputConfiguration,
-    SCRecordingOutputFileType,
-};
+use screencapturekit::error::{SCError, SCStreamErrorCode};
+use screencapturekit::prelude::{SCContentFilter, SCShareableContent, SCStream};
 
 use crate::cursor::CursorLog;
-use crate::{Error, FrameExt, FrameStatus, Rect, Settings, Source, open_stream};
+use crate::timeline::{Timeline, now};
+use crate::writer::Writer;
+use crate::{Error, Frame, FrameExt, FrameStatus, Plan, Rect, Settings, Source};
 
-/// How long macOS may take to start the file or to finish it.
-const FILE_TIMEOUT: Duration = Duration::from_secs(10);
-/// macOS does not report a full disk, and a file it cannot finish does not play. So we stop while
-/// this many bytes are left.
+/// How often the supervisor looks after the recording.
+const TICK: Duration = Duration::from_millis(250);
+/// How long a new stream may take to send its first frame.
+const FIRST_FRAME: Duration = Duration::from_secs(5);
+/// Tries to replace a capture that ended or got stuck.
+const RESTARTS: u32 = 3;
+/// Without new frames for this long, we ask for one, and then restart the capture.
+const STILL: i64 = 2_000_000_000;
+const STUCK: i64 = 1_500_000_000;
+/// A window cannot be asked for a frame, and rarely goes this long without one.
+const STILL_WINDOW: i64 = 5_000_000_000;
+/// A file that runs out of space cannot be finished and does not play. So we stop while this many
+/// bytes are left.
 const MIN_FREE_SPACE: u64 = 200_000_000;
-/// Seconds without a new frame before we ask for one, and then before we call the capture stuck.
-const STILL: f64 = 2.0;
-const STUCK: f64 = 3.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Codec {
-    /// Plays almost anywhere, but Apple's encoder needs over 250 MB for it at 4K.
+    /// Plays almost anywhere, but Apple's encoder needs more memory for it.
     H264,
-    /// About 50 MB less at 4K.
     #[default]
     Hevc,
 }
@@ -42,6 +46,9 @@ pub struct RecordSettings {
     pub capture: Settings,
     pub codec: Codec,
     pub system_audio: bool,
+    /// Whether the pointer is part of the picture. The cursor log is written either way, so that
+    /// the editor can draw the pointer itself.
+    pub show_cursor: bool,
 }
 
 impl Default for RecordSettings {
@@ -50,24 +57,15 @@ impl Default for RecordSettings {
             capture: Settings {
                 // For a smooth 60. Asked for exactly 60, macOS skips frames on 120 Hz displays.
                 fps: 90,
-                // The most macOS allows. The encoder holds frames for a while: with 4, a third of
-                // them were lost, and with 6, a half-second stall slowed the rest of the video.
+                // The most macOS allows. The encoder holds frames for a while.
                 queue_depth: 8,
                 size: None,
             },
             codec: Codec::default(),
             system_audio: false,
+            show_cursor: false,
         }
     }
-}
-
-/// The clock ScreenCaptureKit uses for its timestamps, in seconds.
-pub(crate) fn now() -> f64 {
-    const CLOCK_UPTIME_RAW: u32 = 8;
-    unsafe extern "C" {
-        safe fn clock_gettime_nsec_np(clock: u32) -> u64;
-    }
-    clock_gettime_nsec_np(CLOCK_UPTIME_RAW) as f64 / 1e9
 }
 
 /// Free space for the file at `path`, which does not have to exist yet.
@@ -96,65 +94,87 @@ fn check_space(path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// What the frame callback learns from the frames before dropping them.
-#[derive(Default)]
-pub(crate) struct Progress {
-    /// When the first frame was shown. This is time zero of the video.
-    pub first_frame: OnceLock<f64>,
-    /// When the last new frame arrived, as `f64` bits. A still screen sends none.
-    last_frame: AtomicU64,
-    frames: AtomicU64,
+/// What the capture callbacks, the supervisor and the cursor log share.
+pub(crate) struct Shared {
+    pub timeline: Arc<Timeline>,
     /// Where the captured content is on the screen, in points.
     pub area: Mutex<Option<Rect>>,
+    writer: Mutex<Writer>,
+    /// The number of the current stream. Callbacks of replaced streams are ignored.
+    stream: AtomicU64,
+    /// New frames macOS delivered, and when the last one came.
+    delivered: AtomicU64,
+    last_frame: AtomicI64,
+    /// Why macOS ended the current stream.
+    stream_error: Mutex<Option<SCError>>,
+    stop: AtomicBool,
 }
 
-enum Event {
-    Started,
-    /// The file is complete, or could not be written. Nothing follows this.
-    Ended(Result<(), Error>),
-    /// The capture stopped by itself. macOS still finishes the file after this.
-    Interrupted(Error),
+impl Shared {
+    fn is_current(&self, stream: u64) -> bool {
+        self.stream.load(Ordering::Acquire) == stream
+    }
+
+    fn add_frame(&self, stream: u64, frame: &Frame) {
+        if !self.is_current(stream) || frame.frame_status() != Some(FrameStatus::Complete) {
+            return;
+        }
+        let Some(shown) = timestamp(frame) else {
+            return;
+        };
+        *self.area.lock().unwrap() = frame.screen_rect();
+        self.writer.lock().unwrap().add_frame(frame, shown);
+        self.last_frame.store(now(), Ordering::Release);
+        self.delivered.fetch_add(1, Ordering::Release);
+    }
+
+    fn add_audio(&self, stream: u64, audio: Frame) {
+        if self.is_current(stream)
+            && let Some(start) = timestamp(&audio)
+        {
+            self.writer.lock().unwrap().add_audio(audio, start);
+        }
+    }
+
+    fn quiet_for(&self) -> i64 {
+        now() - self.last_frame.load(Ordering::Acquire)
+    }
+
+    fn should_stop(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
 }
 
-/// A recording in progress. Dropping it without `stop` leaves an unfinished file.
+/// When a frame was shown or a piece of sound started, in nanoseconds of system time.
+fn timestamp(sample: &Frame) -> Option<i64> {
+    let time = sample.presentation_timestamp();
+    let timescale = i128::from(time.timescale);
+    (timescale > 0).then(|| (i128::from(time.value) * 1_000_000_000 / timescale) as i64)
+}
+
+/// A recording in progress. Dropping it finishes the file in the background.
 pub struct Recording {
-    stream: SCStream,
-    refresh: Option<[SCContentFilter; 2]>,
-    refreshes: usize,
-    /// When we asked for a frame that has not arrived yet.
-    asked: Option<f64>,
-    output: SCRecordingOutput,
-    events: Receiver<Event>,
-    /// How writing the file ended, once it has.
-    end: Option<Result<(), Error>>,
-    /// Why the recording has to end early.
-    interrupted: Option<Error>,
-    progress: Arc<Progress>,
-    cursor: CursorLog,
-    path: PathBuf,
+    shared: Arc<Shared>,
+    supervisor: Option<JoinHandle<Result<Finished, Error>>>,
 }
 
 /// A finished recording.
+#[derive(Debug)]
 pub struct Finished {
     pub video: PathBuf,
     /// The cursor log next to the video. It can fail without harming the video.
     pub cursor: io::Result<PathBuf>,
     /// Why the recording ended before `stop`, if it did. The video is complete up to that point.
     pub ended_early: Option<Error>,
-}
-
-fn wait_for_start(events: &Receiver<Event>) -> Result<(), Error> {
-    match events.recv_timeout(FILE_TIMEOUT) {
-        Ok(Event::Started) => Ok(()),
-        Ok(Event::Ended(Err(error)) | Event::Interrupted(error)) => Err(error),
-        Ok(Event::Ended(Ok(()))) | Err(_) => {
-            Err(Error::Recording("macOS did not start the file".into()))
-        }
-    }
+    /// How often the capture was replaced during the recording.
+    pub restarts: u32,
+    /// Frames in the video, and frames lost because the encoder was too busy.
+    pub frames: u64,
+    pub skipped: u64,
 }
 
 impl Recording {
-    /// Records `source` to `path` and returns once macOS is writing the file.
+    /// Records `source` to `path` and returns once the first frame is in the file.
     ///
     /// The extension picks the file type: `mov`, or MP4 for anything else.
     /// The cursor log goes next to it, as `NAME.cursor.jsonl`.
@@ -167,185 +187,290 @@ impl Recording {
             )));
         }
         check_space(path)?;
-        let file_type = if path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("mov"))
-        {
-            SCRecordingOutputFileType::MOV
-        } else {
-            SCRecordingOutputFileType::MP4
-        };
-        let config = SCRecordingOutputConfiguration::new()?
-            .with_output_url(path)
-            .map_err(|e| Error::File(io::Error::new(io::ErrorKind::InvalidInput, e)))?
-            .with_video_codec(match settings.codec {
-                Codec::H264 => SCRecordingOutputCodec::H264,
-                Codec::Hevc => SCRecordingOutputCodec::HEVC,
-            })
-            .with_output_file_type(file_type);
-
-        let (sender, events) = channel();
-        let (started, failed, stopped) = (sender.clone(), sender.clone(), sender.clone());
-        let callbacks = RecordingCallbacks::new()
-            .on_start(move || drop(started.send(Event::Started)))
-            .on_fail(move |e| drop(failed.send(Event::Ended(Err(Error::Recording(e))))))
-            .on_finish(move || drop(sender.send(Event::Ended(Ok(())))));
-        let output = SCRecordingOutput::new_with_delegate(&config, callbacks)
-            .ok_or_else(|| Error::Recording("macOS did not create the recording".into()))?;
-
-        let progress = Arc::new(Progress::default());
-        let frames = progress.clone();
-        let stream = open_stream(
+        let plan = Plan::new(
             source,
             settings.capture,
             settings.system_audio,
-            move |frame| {
-                if frame.frame_status() != Some(FrameStatus::Complete) {
-                    return;
-                }
-                if let Some(shown) = frame.presentation_timestamp().as_seconds() {
-                    frames.first_frame.get_or_init(|| shown);
-                }
-                *frames.area.lock().unwrap() = frame.screen_rect();
-                frames.last_frame.store(now().to_bits(), Ordering::Relaxed);
-                frames.frames.fetch_add(1, Ordering::Release);
-            },
-            move |error| drop(stopped.send(Event::Interrupted(error.into()))),
+            settings.show_cursor,
         )?;
-        let refresh = source.refresh_filters()?;
-        // Added before the start, so the first frame is in the file.
-        stream.add_recording_output(&output)?;
+        let timeline = Arc::new(Timeline::default());
+        let writer = Writer::create(
+            path,
+            plan.size,
+            settings.codec,
+            settings.system_audio,
+            timeline.clone(),
+        )
+        .map_err(Error::Recording)?;
+        let shared = Arc::new(Shared {
+            timeline,
+            area: Mutex::default(),
+            writer: Mutex::new(writer),
+            stream: AtomicU64::new(0),
+            delivered: AtomicU64::new(0),
+            last_frame: AtomicI64::new(now()),
+            stream_error: Mutex::default(),
+            stop: AtomicBool::new(false),
+        });
         let cursor_path = path.with_extension("cursor.jsonl");
-        // This also finds a missing or read-only folder, which macOS reports only at the end.
-        let cursor =
-            CursorLog::start(cursor_path.clone(), progress.clone()).map_err(Error::File)?;
-        let started = stream
-            .start_capture()
-            .map_err(Error::from)
-            .and_then(|()| wait_for_start(&events));
-        if let Err(error) = started {
-            drop(cursor);
-            let _ = std::fs::remove_file(cursor_path);
-            return Err(error);
-        }
-        Ok(Self {
-            stream,
-            refresh,
-            refreshes: 0,
-            asked: None,
-            output,
-            events,
-            end: None,
-            interrupted: None,
-            progress,
-            cursor,
-            path: path.to_owned(),
-        })
-    }
-
-    /// Length of the video so far.
-    pub fn elapsed(&self) -> Duration {
-        let seconds = self.output.recorded_duration().as_seconds();
-        Duration::try_from_secs_f64(seconds.unwrap_or(0.0)).unwrap_or_default()
-    }
-
-    /// New frames macOS delivered so far.
-    pub fn frames(&self) -> u64 {
-        self.progress.frames.load(Ordering::Acquire)
-    }
-
-    /// Whether the recording ended by itself or has to end: no new pictures, or a full disk.
-    /// Call this about once a second. Once it returns true, call `stop` to get the file or the
-    /// error.
-    pub fn has_ended(&mut self) -> bool {
-        while let Ok(event) = self.events.try_recv() {
-            self.note(event);
-        }
-        if self.interrupted.is_none() {
-            self.interrupted = check_space(&self.path).err();
-        }
-        self.check_frames();
-        self.end.is_some() || self.interrupted.is_some()
-    }
-
-    /// Finds a capture that is stuck without an error. Silence alone proves nothing, because a
-    /// still screen sends no frames, so this asks for one.
-    fn check_frames(&mut self) {
-        if self.refresh.is_none() || self.interrupted.is_some() {
-            return;
-        }
-        if self.since_last_frame() < STILL {
-            self.asked = None;
-        } else if let Some(asked) = self.asked {
-            if now() - asked > STUCK {
-                let stuck = "macOS stopped sending pictures of the screen";
-                self.interrupted = Some(Error::Recording(stuck.into()));
+        let started = CursorLog::start(cursor_path.clone(), shared.clone())
+            .map_err(Error::File)
+            .and_then(|cursor| {
+                let mut supervisor = Supervisor {
+                    shared: shared.clone(),
+                    refresh: source.refresh_filters()?,
+                    plan,
+                    stream: None,
+                    window: match source {
+                        Source::Display(_) => None,
+                        Source::Window(window) => Some(window.id),
+                    },
+                    path: path.to_owned(),
+                    cursor,
+                    refreshes: 0,
+                    asked: None,
+                    space_checked: Instant::now(),
+                    restarts: 0,
+                };
+                supervisor.open_stream()?;
+                Ok(supervisor)
+            });
+        match started {
+            Ok(supervisor) => Ok(Self {
+                shared,
+                supervisor: Some(thread::spawn(|| supervisor.run())),
+            }),
+            Err(error) => {
+                // Nothing was recorded, so leave nothing behind.
+                let _ = std::fs::remove_file(path);
+                let _ = std::fs::remove_file(cursor_path);
+                Err(error)
             }
-        } else {
-            self.request_frame();
-            self.asked = Some(now());
         }
     }
 
-    fn since_last_frame(&self) -> f64 {
-        now() - f64::from_bits(self.progress.last_frame.load(Ordering::Relaxed))
+    /// Leaves out everything until `resume`: picture, sound and cursor.
+    pub fn pause(&self) {
+        self.shared.timeline.pause();
     }
 
-    /// Makes macOS send a frame even if the screen is still.
-    fn request_frame(&mut self) -> bool {
-        let Some(filters) = &self.refresh else {
-            return false;
-        };
-        self.refreshes += 1;
-        let filter = &filters[self.refreshes % 2];
-        self.stream.update_content_filter(filter).is_ok()
+    pub fn resume(&self) {
+        self.shared.timeline.resume();
     }
 
-    fn note(&mut self, event: Event) {
-        match event {
-            Event::Started => {}
-            Event::Ended(end) => self.end = Some(end),
-            Event::Interrupted(error) => self.interrupted = Some(error),
-        }
+    pub fn is_paused(&self) -> bool {
+        self.shared.timeline.is_paused()
+    }
+
+    /// Length of the video so far, without pauses.
+    pub fn elapsed(&self) -> Duration {
+        Duration::from_nanos(self.shared.timeline.length().max(0) as u64)
+    }
+
+    /// Whether the recording ended by itself. Its file is complete by then. Call `stop` to get it.
+    pub fn has_ended(&self) -> bool {
+        self.supervisor.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
     /// Stops recording and waits until the file is complete.
     pub fn stop(mut self) -> Result<Finished, Error> {
-        if self.has_ended() {
-            let ended = Error::Recording("macOS ended the recording".into());
-            self.interrupted.get_or_insert(ended);
-        } else {
-            self.extend_to_now();
+        self.request_stop();
+        self.supervisor
+            .take()
+            .map(JoinHandle::join)
+            .and_then(Result::ok)
+            .unwrap_or_else(|| Err(Error::Recording("the recorder crashed".into())))
+    }
+
+    fn request_stop(&self) {
+        self.shared.stop.store(true, Ordering::Release);
+        if let Some(supervisor) = &self.supervisor {
+            supervisor.thread().unpark();
         }
-        if let Err(error) = self.stream.stop_capture() {
-            self.interrupted.get_or_insert(error.into());
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        self.request_stop();
+    }
+}
+
+struct Supervisor {
+    shared: Arc<Shared>,
+    plan: Plan,
+    stream: Option<SCStream>,
+    refresh: Option<[SCContentFilter; 2]>,
+    refreshes: usize,
+    /// The window being recorded, if it is not a display.
+    window: Option<u32>,
+    path: PathBuf,
+    cursor: CursorLog,
+    /// When we asked for a frame that has not come yet.
+    asked: Option<i64>,
+    space_checked: Instant,
+    restarts: u32,
+}
+
+impl Supervisor {
+    fn run(mut self) -> Result<Finished, Error> {
+        let mut ended_early = None;
+        while !self.shared.should_stop() && ended_early.is_none() {
+            thread::park_timeout(TICK);
+            ended_early = self.look_after().err();
         }
-        while self.end.is_none() {
-            let Ok(event) = self.events.recv_timeout(FILE_TIMEOUT) else {
-                let unfinished = Error::Recording("macOS did not finish the file".into());
-                return Err(self.interrupted.unwrap_or(unfinished));
+        self.finish(ended_early)
+    }
+
+    /// Fails when the recording has to end.
+    fn look_after(&mut self) -> Result<(), Error> {
+        {
+            let mut writer = self.shared.writer.lock().unwrap();
+            writer.repeat_if_still();
+            if let Some(reason) = writer.failure() {
+                return Err(Error::Recording(reason));
+            }
+        }
+        if self.space_checked.elapsed() > Duration::from_secs(1) {
+            check_space(&self.path)?;
+            self.space_checked = Instant::now();
+        }
+        let error = self.shared.stream_error.lock().unwrap().take();
+        if let Some(error) = error {
+            let code = error.stream_error_code();
+            let by_user = matches!(
+                code,
+                Some(SCStreamErrorCode::UserStopped | SCStreamErrorCode::UserDeclined)
+            );
+            return if by_user {
+                Err(error.into())
+            } else {
+                self.restart(error.into())
             };
-            self.note(event);
+        }
+        if self.is_stuck()? {
+            let stuck = "macOS stopped sending pictures of the screen";
+            return self.restart(Error::Recording(stuck.into()));
+        }
+        Ok(())
+    }
+
+    /// Finds a capture that ended or got stuck without an error. Silence alone proves nothing,
+    /// because a still screen sends no frames.
+    fn is_stuck(&mut self) -> Result<bool, Error> {
+        let quiet = self.shared.quiet_for();
+        if let Some(window) = self.window {
+            if quiet < STILL_WINDOW {
+                return Ok(false);
+            }
+            // A hidden window sends no frames. Look again after the same time.
+            let is_visible = is_window_visible(window)?;
+            self.shared.last_frame.store(now(), Ordering::Release);
+            return Ok(is_visible);
+        }
+        if quiet < STILL {
+            self.asked = None;
+        } else if let Some(asked) = self.asked {
+            return Ok(now() - asked > STUCK);
+        } else if let (Some(stream), Some(filters)) = (&self.stream, &self.refresh) {
+            self.refreshes += 1;
+            // If this fails, no frame comes, and the capture is restarted.
+            let _ = stream.update_content_filter(&filters[self.refreshes % 2]);
+            self.asked = Some(now());
+        }
+        Ok(false)
+    }
+
+    /// Replaces the stream and continues the same file.
+    fn restart(&mut self, mut reason: Error) -> Result<(), Error> {
+        for attempt in 0..RESTARTS {
+            thread::park_timeout(Duration::from_millis(500) * attempt);
+            if self.shared.should_stop() {
+                return Ok(());
+            }
+            if let Some(window) = self.window {
+                is_window_visible(window)?;
+            }
+            match self.open_stream() {
+                Ok(()) => {
+                    self.restarts += 1;
+                    return Ok(());
+                }
+                Err(error) => reason = error,
+            }
+        }
+        Err(reason)
+    }
+
+    /// Starts a new stream in place of the current one and waits for its first frame.
+    fn open_stream(&mut self) -> Result<(), Error> {
+        let number = self.shared.stream.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(old) = self.stream.take() {
+            // It has usually ended already, which is not an error here.
+            let _ = old.stop_capture();
+        }
+        self.shared.stream_error.lock().unwrap().take();
+        self.asked = None;
+        let delivered = self.shared.delivered.load(Ordering::Acquire);
+
+        let (frames, audio, errors) = (
+            self.shared.clone(),
+            self.shared.clone(),
+            self.shared.clone(),
+        );
+        let stream = self.plan.open(
+            move |frame| frames.add_frame(number, &frame),
+            move |sample| audio.add_audio(number, sample),
+            move |error| {
+                if errors.is_current(number) {
+                    *errors.stream_error.lock().unwrap() = Some(error);
+                }
+            },
+        )?;
+        stream.start_capture()?;
+        self.stream = Some(stream);
+
+        let start = Instant::now();
+        while start.elapsed() < FIRST_FRAME && !self.shared.should_stop() {
+            if self.shared.delivered.load(Ordering::Acquire) > delivered {
+                return Ok(());
+            }
+            if let Some(error) = self.shared.stream_error.lock().unwrap().take() {
+                return Err(error.into());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        Err(Error::Recording("macOS sent no pictures".into()))
+    }
+
+    fn finish(mut self, ended_early: Option<Error>) -> Result<Finished, Error> {
+        // The length stands still from here on.
+        self.shared.timeline.pause();
+        let end = self.shared.timeline.length();
+        // From here on, late frames and sound are ignored.
+        self.shared.stream.fetch_add(1, Ordering::AcqRel);
+        if let Some(stream) = self.stream.take() {
+            let _ = stream.stop_capture();
         }
         let cursor = self.cursor.stop();
-        self.end.unwrap_or(Ok(()))?;
+        let mut writer = self.shared.writer.lock().unwrap();
+        writer.finish(end).map_err(Error::Recording)?;
         Ok(Finished {
             video: self.path,
             cursor,
-            ended_early: self.interrupted,
+            ended_early,
+            restarts: self.restarts,
+            frames: writer.frames,
+            skipped: writer.skipped,
         })
     }
+}
 
-    /// The video ends at its last frame, and a still screen sends no frames. Asks for one more
-    /// frame, so the video keeps a still ending.
-    fn extend_to_now(&mut self) {
-        let frames = self.frames();
-        if self.since_last_frame() < 0.05 || !self.request_frame() {
-            return;
-        }
-        let deadline = Instant::now() + Duration::from_millis(500);
-        while self.frames() == frames && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
+/// Whether the window is on screen now. Fails if it was closed.
+fn is_window_visible(id: u32) -> Result<bool, Error> {
+    let windows = SCShareableContent::get()?.windows();
+    let window = windows.iter().find(|w| w.window_id() == id);
+    window
+        .map(|w| w.is_on_screen())
+        .ok_or_else(|| Error::Recording("the window was closed".into()))
 }

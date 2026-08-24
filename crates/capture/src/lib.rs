@@ -2,6 +2,9 @@
 
 mod cursor;
 mod record;
+mod shape;
+mod timeline;
+mod writer;
 
 use std::fmt;
 
@@ -19,6 +22,7 @@ pub use screencapturekit::prelude::{
 unsafe extern "C" {
     safe fn CGPreflightScreenCaptureAccess() -> bool;
     safe fn CGRequestScreenCaptureAccess() -> bool;
+    safe fn CGMainDisplayID() -> u32;
 }
 
 /// Whether macOS already lets us record the screen. Never shows a prompt.
@@ -132,6 +136,8 @@ pub enum Source<'a> {
 
 impl Source<'_> {
     fn filter(self) -> Result<SCContentFilter, Error> {
+        // Connects to the window server. Without it, a window filter crashes the process.
+        CGMainDisplayID();
         let filter = SCContentFilter::create();
         Ok(match self {
             Self::Display(display) => filter
@@ -176,44 +182,79 @@ impl Default for Settings {
     }
 }
 
-/// Creates a stream that captures `source` in 420v, without starting it.
-fn open_stream(
-    source: Source,
-    settings: Settings,
+/// Everything needed to open a stream, and to open it again if macOS ends it.
+struct Plan {
+    filter: SCContentFilter,
+    config: SCStreamConfiguration,
+    /// Output size in pixels.
+    size: (u32, u32),
     system_audio: bool,
-    on_frame: impl Fn(Frame) + Send + Sync + 'static,
-    on_error: impl Fn(SCError) + Send + Sync + 'static,
-) -> Result<SCStream, Error> {
-    let filter = source.filter()?;
-    let (width, height) = settings.size.unwrap_or_else(|| match source {
-        Source::Display(display) => (display.width, display.height),
-        Source::Window(_) => {
-            let size = filter.content_rect().size;
-            let scale = f64::from(filter.point_pixel_scale());
-            ((size.width * scale) as u32, (size.height * scale) as u32)
-        }
-    });
-    let mut config = SCStreamConfiguration::new()
+}
+
+impl Plan {
+    /// Captures `source` in 420v and sRGB.
+    fn new(
+        source: Source,
+        settings: Settings,
+        system_audio: bool,
+        show_cursor: bool,
+    ) -> Result<Self, Error> {
+        let filter = source.filter()?;
+        let (width, height) = settings.size.unwrap_or_else(|| match source {
+            Source::Display(display) => (display.width, display.height),
+            Source::Window(_) => {
+                let size = filter.content_rect().size;
+                let scale = f64::from(filter.point_pixel_scale());
+                ((size.width * scale) as u32, (size.height * scale) as u32)
+            }
+        });
         // Video encoders need even sizes.
-        .with_width(width & !1)
-        .with_height(height & !1)
-        .with_pixel_format(PixelFormat::YCbCr_420v)
-        .with_fps(settings.fps)
-        .with_queue_depth(settings.queue_depth)
-        .with_shows_cursor(true);
-    if system_audio {
-        config = config
-            .with_captures_audio(true)
-            .with_sample_rate(48_000)
-            .with_channel_count(2)
-            .with_excludes_current_process_audio(true);
+        let size = (width & !1, height & !1);
+        let mut config = SCStreamConfiguration::new()
+            .with_width(size.0)
+            .with_height(size.1)
+            .with_pixel_format(PixelFormat::YCbCr_420v)
+            .with_fps(settings.fps)
+            .with_queue_depth(settings.queue_depth)
+            .with_shows_cursor(show_cursor);
+        // Fails only for a name with a null byte.
+        let _ = config.set_color_space_name("kCGColorSpaceSRGB");
+        if system_audio {
+            config = config
+                .with_captures_audio(true)
+                .with_sample_rate(48_000)
+                .with_channel_count(2)
+                .with_excludes_current_process_audio(true);
+        }
+        Ok(Self {
+            filter,
+            config,
+            size,
+            system_audio,
+        })
     }
-    let mut stream = SCStream::new_with_delegate(&filter, &config, ErrorHandler::new(on_error))?;
-    stream.add_output_handler(
-        move |frame: Frame, _: SCStreamOutputType| on_frame(frame),
-        SCStreamOutputType::Screen,
-    )?;
-    Ok(stream)
+
+    /// Creates a stream without starting it.
+    fn open(
+        &self,
+        on_frame: impl Fn(Frame) + Send + Sync + 'static,
+        on_audio: impl Fn(Frame) + Send + Sync + 'static,
+        on_error: impl Fn(SCError) + Send + Sync + 'static,
+    ) -> Result<SCStream, SCError> {
+        let on_error = ErrorHandler::new(on_error);
+        let mut stream = SCStream::new_with_delegate(&self.filter, &self.config, on_error)?;
+        stream.add_output_handler(
+            move |frame: Frame, _: SCStreamOutputType| on_frame(frame),
+            SCStreamOutputType::Screen,
+        )?;
+        if self.system_audio {
+            stream.add_output_handler(
+                move |audio: Frame, _: SCStreamOutputType| on_audio(audio),
+                SCStreamOutputType::Audio,
+            )?;
+        }
+        Ok(stream)
+    }
 }
 
 /// A running capture that hands over each frame. Nothing is saved.
@@ -234,9 +275,8 @@ impl Capture {
         on_frame: impl Fn(Frame) + Send + Sync + 'static,
         on_error: impl Fn(Error) + Send + Sync + 'static,
     ) -> Result<Self, Error> {
-        let stream = open_stream(source, settings, false, on_frame, move |error| {
-            on_error(error.into());
-        })?;
+        let plan = Plan::new(source, settings, false, true)?;
+        let stream = plan.open(on_frame, |_| {}, move |error| on_error(error.into()))?;
         stream.start_capture()?;
         Ok(Self { stream })
     }

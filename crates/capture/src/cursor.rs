@@ -7,7 +7,9 @@
 //! - `{"t":0,"area":[x,y,width,height]}` is what the video shows. It repeats when a window moves.
 //! - `{"t":0.5,"x":10,"y":20}` is a move.
 //! - `{"t":0.5,"down":"left"}` and `{"t":0.6,"up":"left"}` are clicks, at the last position.
-//! - `{"t":0.5,"shape":"text"}` is a new pointer shape, or `other` if we do not know it.
+//! - `{"t":0.5,"shape":"text"}` is a new pointer shape.
+//!
+//! Nothing is logged during a pause.
 
 use std::ffi::c_void;
 use std::fs::File;
@@ -18,12 +20,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use objc2::rc::{Retained, autoreleasepool};
-use objc2_app_kit::{NSCursor, NSCursorFrameResizeDirections, NSCursorFrameResizePosition};
-use objc2_foundation::NSData;
 use screencapturekit::prelude::CGPoint;
 
-use crate::record::{Progress, now};
+use crate::record::Shared;
+use crate::shape::Shapes;
+use crate::timeline::now;
 
 /// Twice per frame at 60 fps.
 const TICK: Duration = Duration::from_millis(8);
@@ -49,11 +50,11 @@ pub(crate) struct CursorLog {
 
 impl CursorLog {
     /// Creates the file right away. The log itself begins with the first video frame.
-    pub fn start(path: PathBuf, progress: Arc<Progress>) -> io::Result<Self> {
+    pub fn start(path: PathBuf, shared: Arc<Shared>) -> io::Result<Self> {
         let file = File::create(&path)?;
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
-        let thread = thread::spawn(move || write_log(file, &progress, &stopped).map(|()| path));
+        let thread = thread::spawn(move || write_log(file, &shared, &stopped).map(|()| path));
         Ok(Self {
             stop,
             thread: Some(thread),
@@ -76,20 +77,10 @@ impl Drop for CursorLog {
     }
 }
 
-fn write_log(file: File, progress: &Progress, stop: &AtomicBool) -> io::Result<()> {
-    let start = loop {
-        if let Some(start) = progress.first_frame.get() {
-            break *start;
-        }
-        if stop.load(Ordering::Relaxed) {
-            return Err(io::Error::other("the video has no frames"));
-        }
-        thread::sleep(TICK);
-    };
-
+fn write_log(file: File, shared: &Shared, stop: &AtomicBool) -> io::Result<()> {
     let mut file = BufWriter::new(file);
     writeln!(file, r#"{{"version":1}}"#)?;
-    let shapes = known_shapes();
+    let shapes = Shapes::load();
     let mut presses = BUTTONS.map(|(_, down, _)| count(down));
     let mut releases = BUTTONS.map(|(_, _, up)| count(up));
     let (mut area, mut position, mut shape) = (None, None, None);
@@ -98,9 +89,16 @@ fn write_log(file: File, progress: &Progress, stop: &AtomicBool) -> io::Result<(
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let t = now() - start;
+        // Before the counters are read, so that clicks during a pause are not logged after it.
+        let Some(t) = shared.timeline.at(now()) else {
+            presses = BUTTONS.map(|(_, down, _)| count(down));
+            releases = BUTTONS.map(|(_, _, up)| count(up));
+            thread::sleep(TICK);
+            continue;
+        };
+        let t = t as f64 / 1e9;
 
-        let new_area = *progress.area.lock().unwrap();
+        let new_area = *shared.area.lock().unwrap();
         if let Some(r) = new_area.filter(|_| new_area != area) {
             let (origin, size) = (r.origin, r.size);
             writeln!(
@@ -139,14 +137,10 @@ fn write_log(file: File, progress: &Progress, stop: &AtomicBool) -> io::Result<(
         }
 
         if tick % SHAPE_TICKS == 0 {
-            let new_shape = pointer_shape(&shapes);
-            if new_shape.is_some() && new_shape != shape {
-                shape = new_shape;
-                writeln!(
-                    file,
-                    r#"{{"t":{t:.4},"shape":"{}"}}"#,
-                    shape.unwrap_or_default()
-                )?;
+            let new_shape = shapes.current((new_position.x, new_position.y));
+            if shape != Some(new_shape) {
+                writeln!(file, r#"{{"t":{t:.4},"shape":"{new_shape}"}}"#)?;
+                shape = Some(new_shape);
             }
         }
         thread::sleep(TICK);
@@ -166,50 +160,4 @@ fn pointer() -> CGPoint {
         CFRelease(event);
         location
     }
-}
-
-type Shape = (&'static str, Retained<NSData>);
-
-/// The system's own cursors, to compare with the one on screen.
-/// Arrow and text only load in a process that has an `NSApplication`.
-fn known_shapes() -> Vec<Shape> {
-    use NSCursorFrameResizeDirections as Direction;
-    use NSCursorFrameResizePosition as Corner;
-    let resize = NSCursor::frameResizeCursorFromPosition_inDirections;
-    [
-        ("arrow", NSCursor::arrowCursor()),
-        ("text", NSCursor::IBeamCursor()),
-        ("pointer", NSCursor::pointingHandCursor()),
-        ("crosshair", NSCursor::crosshairCursor()),
-        ("open-hand", NSCursor::openHandCursor()),
-        ("closed-hand", NSCursor::closedHandCursor()),
-        ("resize-horizontal", NSCursor::columnResizeCursor()),
-        ("resize-horizontal", resize(Corner::Left, Direction::All)),
-        ("resize-vertical", NSCursor::rowResizeCursor()),
-        ("resize-vertical", resize(Corner::Top, Direction::All)),
-        (
-            "resize-diagonal-down",
-            resize(Corner::TopLeft, Direction::All),
-        ),
-        (
-            "resize-diagonal-up",
-            resize(Corner::TopRight, Direction::All),
-        ),
-        ("not-allowed", NSCursor::operationNotAllowedCursor()),
-    ]
-    .into_iter()
-    .filter_map(|(name, cursor)| Some((name, cursor.image().TIFFRepresentation()?)))
-    .collect()
-}
-
-fn pointer_shape(shapes: &[Shape]) -> Option<&'static str> {
-    // Deprecated without a replacement. Once macOS returns nil here, the log has no shapes.
-    #[expect(deprecated)]
-    autoreleasepool(|_| {
-        let image = NSCursor::currentSystemCursor()?
-            .image()
-            .TIFFRepresentation()?;
-        let known = shapes.iter().find(|(_, known)| *known == image);
-        Some(known.map_or("other", |(name, _)| name))
-    })
 }

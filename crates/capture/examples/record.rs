@@ -4,7 +4,7 @@
 //! cargo run --release -p capture --example record -- FILE [OPTION=VALUE]...
 //!
 //! Options: seconds=10 display=ID window=ID fps=90 queue=8 size=1920x1080 codec=h264|hevc
-//! audio=yes memory=no
+//! audio=yes cursor=yes memory=no pause=SECOND-SECOND
 
 use std::error::Error;
 use std::path::Path;
@@ -71,8 +71,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut settings = RecordSettings::default();
     let mut source = Source::Display(displays.first().ok_or("no display")?);
-    let mut seconds = 10;
+    let mut seconds: u64 = 10;
     let mut memory = true;
+    let mut pause: Option<(u64, u64)> = None;
     for arg in args {
         let (name, value) = arg.split_once('=').ok_or("options look like NAME=VALUE")?;
         match name {
@@ -95,6 +96,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             "codec" if value == "h264" => settings.codec = Codec::H264,
             "codec" if value == "hevc" => settings.codec = Codec::Hevc,
+            "cursor" => settings.show_cursor = value == "yes",
+            "pause" => {
+                let (from, to) = value.split_once('-').ok_or("pause looks like 3-6")?;
+                pause = Some((from.parse()?, to.parse()?));
+            }
             "memory" => memory = value != "no",
             "audio" => settings.system_audio = value == "yes",
             _ => return Err(format!("unknown option {arg}").into()),
@@ -104,10 +110,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     if memory {
         print_memory("before");
     }
-    let mut recording = Recording::start(source, settings, Path::new(&path))?;
+    let recording = Recording::start(source, settings, Path::new(&path))?;
     println!("recording: {settings:?}");
     for second in 1..=seconds {
         std::thread::sleep(Duration::from_secs(1));
+        match pause {
+            Some((from, _)) if second == from => recording.pause(),
+            Some((_, to)) if second == to => recording.resume(),
+            _ => {}
+        }
         if recording.has_ended() {
             break;
         }
@@ -115,15 +126,15 @@ fn main() -> Result<(), Box<dyn Error>> {
             print_memory(&format!("{second:>3} s"));
         }
     }
-    println!(
-        "stopping at {:.2} s after {} frames",
-        recording.elapsed().as_secs_f64(),
-        recording.frames()
-    );
+    println!("stopping at {:.2} s", recording.elapsed().as_secs_f64());
     let finished = recording.stop()?;
     if let Some(reason) = finished.ended_early {
         println!("ended early: {reason}");
     }
+    println!(
+        "{} frames, {} skipped, {} restarts",
+        finished.frames, finished.skipped, finished.restarts
+    );
     println!("video: {}", finished.video.display());
     match finished.cursor {
         Ok(path) => println!("cursor log: {}", path.display()),
