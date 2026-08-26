@@ -1,11 +1,8 @@
-//! The microphones of this Mac, and the permission to use them.
+//! The microphones of this Mac.
 
-use block2::RcBlock;
-use objc2::runtime::Bool;
 use objc2_av_foundation::{
-    AVAuthorizationStatus, AVCaptureDevice, AVCaptureDeviceDiscoverySession,
-    AVCaptureDevicePosition, AVCaptureDeviceTypeExternal, AVCaptureDeviceTypeMicrophone,
-    AVMediaTypeAudio,
+    AVCaptureDevice, AVCaptureDeviceDiscoverySession, AVCaptureDevicePosition,
+    AVCaptureDeviceTypeExternal, AVCaptureDeviceTypeMicrophone, AVMediaTypeAudio,
 };
 use objc2_foundation::{NSArray, NSString};
 
@@ -51,38 +48,5 @@ pub fn microphones() -> Vec<(String, String)> {
         devices
             .map(|d| (d.uniqueID().to_string(), d.localizedName().to_string()))
             .collect()
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MicrophonePermission {
-    Allowed,
-    NotAsked,
-    /// Only the user can change this, in System Settings.
-    Refused,
-}
-
-pub fn microphone_permission() -> MicrophonePermission {
-    // SAFETY: a plain lookup.
-    let status = unsafe {
-        AVMediaTypeAudio.map(|audio| AVCaptureDevice::authorizationStatusForMediaType(audio))
-    };
-    match status {
-        Some(AVAuthorizationStatus::Authorized) => MicrophonePermission::Allowed,
-        Some(AVAuthorizationStatus::NotDetermined) => MicrophonePermission::NotAsked,
-        _ => MicrophonePermission::Refused,
-    }
-}
-
-/// Asks the user for the microphone. `answer` runs on another thread.
-///
-/// The app needs `NSMicrophoneUsageDescription` in its Info.plist, or macOS ends it.
-pub fn request_microphone(answer: impl Fn(bool) + Send + 'static) {
-    let answer = RcBlock::new(move |allowed: Bool| answer(allowed.as_bool()));
-    // SAFETY: the block takes what this method documents.
-    unsafe {
-        if let Some(audio) = AVMediaTypeAudio {
-            AVCaptureDevice::requestAccessForMediaType_completionHandler(audio, &answer);
-        }
     }
 }

@@ -17,7 +17,15 @@ use serde::{Deserialize, Serialize};
 const DETAILS: &str = "json";
 const UNFINISHED: &str = "unfinished.json";
 /// Everything that can belong to a video, by what replaces its extension.
-const COMPANIONS: [&str; 5] = [DETAILS, UNFINISHED, "cursor.jsonl", "system.m4a", "mic.m4a"];
+const COMPANIONS: [&str; 7] = [
+    DETAILS,
+    UNFINISHED,
+    "cursor.jsonl",
+    "system.m4a",
+    "mic.m4a",
+    "camera.mov",
+    "edit.json",
+];
 
 /// The setting for a folder that the user chose.
 const FOLDER: &str = "recordingsFolder";
@@ -58,15 +66,21 @@ pub fn choose_folder(folder: Option<&Path>) {
 }
 
 /// `date` as text, like `2026-12-23 at 10.15.30`.
-fn format_date(date: &NSDate, format: &NSString) -> String {
+fn format(date: &NSDate, format: &NSString) -> String {
     let formatter = NSDateFormatter::new();
     formatter.setDateFormat(Some(format));
     formatter.stringFromDate(date).to_string()
 }
 
+/// Seconds since 1970 as a date for the user.
+pub fn format_date(created: u64) -> String {
+    let date = NSDate::dateWithTimeIntervalSince1970(created as f64);
+    format(&date, ns_string!("d MMM yyyy, HH:mm"))
+}
+
 /// A path for a new recording, named after the current time.
 pub fn new_path() -> io::Result<PathBuf> {
-    let now = format_date(&NSDate::now(), ns_string!("yyyy-MM-dd 'at' HH.mm.ss"));
+    let now = format(&NSDate::now(), ns_string!("yyyy-MM-dd 'at' HH.mm.ss"));
     let folder = folder()?;
     let mut path = folder.join(format!("Recording {now}.mp4"));
     let mut copy = 2;
@@ -183,7 +197,8 @@ pub fn recover_all() -> Vec<Recovered> {
 pub struct Entry {
     pub video: PathBuf,
     pub name: String,
-    pub created: String,
+    /// Seconds since 1970.
+    pub created: u64,
     pub length: Option<Duration>,
     /// Bytes, with everything that belongs to it.
     pub size: u64,
@@ -196,12 +211,14 @@ pub fn list() -> io::Result<Vec<Entry>> {
         let extension = path.extension().unwrap_or_default();
         (extension == "mp4" || extension == "mov") && !path.with_extension(UNFINISHED).exists()
     });
-    let mut entries: Vec<(u64, Entry)> = videos.filter_map(|video| entry(&video)).collect();
-    entries.sort_by_key(|(created, _)| std::cmp::Reverse(*created));
-    Ok(entries.into_iter().map(|(_, entry)| entry).collect())
+    // The facecam belongs to another video.
+    let videos = videos.filter(|video| !video.to_string_lossy().ends_with(".camera.mov"));
+    let mut entries: Vec<Entry> = videos.filter_map(|video| entry(&video)).collect();
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.created));
+    Ok(entries)
 }
 
-fn entry(video: &Path) -> Option<(u64, Entry)> {
+fn entry(video: &Path) -> Option<Entry> {
     let details = Details::read(&video.with_extension(DETAILS));
     let created = match &details {
         Some(details) => details.created,
@@ -210,20 +227,92 @@ fn entry(video: &Path) -> Option<(u64, Entry)> {
             created.duration_since(UNIX_EPOCH).ok()?.as_secs()
         }
     };
-    let date = NSDate::dateWithTimeIntervalSince1970(created as f64);
     let sizes = files_of(video);
     let sizes = sizes.iter().filter_map(|file| fs::metadata(file).ok());
-    let entry = Entry {
+    Some(Entry {
         name: video.file_stem()?.to_string_lossy().into(),
-        created: format_date(&date, ns_string!("d MMM yyyy, HH:mm")),
+        created,
         length: match details {
             Some(details) => Some(Duration::from_secs_f64(details.length.max(0.0))),
             None => capture::video_length(video),
         },
         size: sizes.map(|file| file.len()).sum(),
         video: video.into(),
+    })
+}
+
+/// The user's own wallpapers. Pictures that are put here can be chosen in the editor.
+pub fn wallpaper_folder() -> io::Result<PathBuf> {
+    let folder = support_folder()?.join("Wallpapers");
+    fs::create_dir_all(&folder)?;
+    Ok(folder)
+}
+
+/// Where the app keeps what belongs to it and not to a recording.
+pub fn support_folder() -> io::Result<PathBuf> {
+    let home = std::env::home_dir().ok_or_else(|| io::Error::other("no home folder"))?;
+    let folder = home.join("Library/Application Support/Frame Recorder");
+    fs::create_dir_all(&folder)?;
+    Ok(folder)
+}
+
+/// The user's own wallpapers, and then those of macOS that are on this Mac in full size.
+pub fn wallpapers() -> Vec<PathBuf> {
+    let list = |folder: &Path| {
+        let files = fs::read_dir(folder).into_iter().flatten();
+        let files = files.filter_map(|file| Some(file.ok()?.path()));
+        let mut files: Vec<_> = files.filter(|file| is_picture(file)).collect();
+        files.sort();
+        files
     };
-    Some((created, entry))
+    let mut all = wallpaper_folder().map_or_else(|_| Vec::new(), |folder| list(&folder));
+    all.extend(list(Path::new("/System/Library/Desktop Pictures")));
+    all
+}
+
+fn is_picture(file: &Path) -> bool {
+    let kind = file.extension().unwrap_or_default().to_ascii_lowercase();
+    let kinds = ["jpg", "jpeg", "png", "heic", "webp", "tiff"];
+    let is_hidden = file
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with('.'));
+    !is_hidden && kinds.iter().any(|known| kind == *known)
+}
+
+/// Copies a picture to the user's wallpapers, so that it is there even if the original goes away.
+pub fn add_wallpaper(file: &Path) -> io::Result<PathBuf> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "this is not a picture");
+    let name = file
+        .file_name()
+        .filter(|_| is_picture(file))
+        .ok_or_else(invalid)?;
+    let to = wallpaper_folder()?.join(name);
+    if to != file {
+        fs::copy(file, &to)?;
+    }
+    Ok(to)
+}
+
+/// Copies a video into the library. On most disks this takes no time and no space.
+pub fn import(file: &Path) -> io::Result<()> {
+    let invalid = |message: &str| io::Error::new(io::ErrorKind::InvalidInput, message);
+    let extension = file.extension().unwrap_or_default().to_ascii_lowercase();
+    if extension != "mp4" && extension != "mov" {
+        return Err(invalid("only MP4 and MOV videos can be imported"));
+    }
+    if capture::video_length(file).is_none() {
+        return Err(invalid("this video cannot be played"));
+    }
+    let name = file.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = extension.to_string_lossy();
+    let folder = folder()?;
+    let mut to = folder.join(format!("{name}.{extension}"));
+    let mut copy = 2;
+    while to.exists() {
+        to = folder.join(format!("{name} {copy}.{extension}"));
+        copy += 1;
+    }
+    fs::copy(file, to).map(|_| ())
 }
 
 /// The video and everything that belongs to it, as far as it exists.

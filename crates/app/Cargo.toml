@@ -9,20 +9,24 @@ publish.workspace = true
 
 [dependencies]
 capture = { path = "../capture" }
+editor = { path = "../editor" }
+media = { path = "../media" }
 block2 = "0.6"
 dispatch2 = "0.3"
 objc2 = { version = "=0.6.5", default-features = false, features = ["std"] }
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
-    "std", "NSAlert", "NSApplication", "NSBezierPath", "NSBox", "NSButton", "NSButtonCell", "NSCell", "NSColor", "NSControl", "NSCursor", "NSEvent", "NSFont", "NSFontDescriptor", "NSGraphics", "NSImage",
-    "NSImageCell", "NSImageView", "NSLayoutAnchor", "NSLayoutConstraint", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPanel", "NSParagraphStyle", "NSPopUpButton", "NSResponder",
-    "NSRunningApplication", "NSSavePanel", "NSScreen", "NSScrollView", "NSStackView", "NSStatusBar", "NSStatusBarButton",
-    "NSStatusItem", "NSTableColumn", "NSTableHeaderView", "NSTableView", "NSText", "NSTextField", "NSTextView", "NSUserInterfaceItemIdentification", "NSUserInterfaceLayout", "NSView", "NSVisualEffectView", "NSWindow", "NSWorkspace",
-    "block2", "objc2-core-foundation", "objc2-core-graphics", "objc2-quartz-core",
+    "std", "NSAccessibility", "NSAccessibilityProtocols", "NSActionCell", "NSAlert", "NSAppearance", "NSApplication", "NSAttributedString", "NSBezierPath", "NSBox", "NSButton", "NSButtonCell", "NSCell", "NSClipView", "NSClickGestureRecognizer", "NSCollectionView", "NSCollectionViewFlowLayout", "NSCollectionViewLayout", "NSColor", "NSColorSpace", "NSColorWell", "NSGraphicsContext", "NSControl", "NSCursor", "NSEvent", "NSFont", "NSFontDescriptor", "NSGestureRecognizer", "NSGradient", "NSGraphics", "NSImage",
+    "NSImageCell", "NSImageView", "NSLayoutAnchor", "NSLayoutConstraint", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPanel", "NSParagraphStyle", "NSPopUpButton", "NSPopover", "NSProgressIndicator", "NSPopUpButtonCell", "NSMenuItemCell", "NSResponder",
+    "NSRunningApplication", "NSSavePanel", "NSSearchField", "NSScroller", "NSSlider", "NSSliderCell", "NSSwitch", "NSScreen", "NSScrollView", "NSStackView", "NSStatusBar", "NSStatusBarButton",
+    "NSStatusItem", "NSStringDrawing", "NSText", "NSTextField", "NSTextView", "NSTrackingArea", "NSUserInterfaceItemIdentification", "NSUserInterfaceLayout", "NSView", "NSViewController", "NSWindow", "NSWorkspace",
+    "block2", "libc", "objc2-core-foundation", "objc2-core-graphics", "objc2-quartz-core",
 ] }
+objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std"] }
+objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["std", "CGImage"] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = [
-    "std", "NSArray", "NSDate", "NSDateFormatter", "NSDictionary", "NSEnumerator", "NSError", "NSFileManager", "NSFormatter", "NSIndexSet", "NSGeometry", "NSNotification", "NSObject", "NSString", "NSThread",
+    "std", "NSArray", "NSAttributedString", "NSRange", "NSDate", "NSDateFormatter", "NSDictionary", "NSEnumerator", "NSError", "NSFileManager", "NSFormatter", "NSIndexPath", "NSSet", "NSGeometry", "NSNotification", "NSRunLoop", "NSObject", "NSString", "NSThread",
     "NSURL", "NSUserDefaults", "NSValue", "objc2-core-foundation",
 ] }
-objc2-quartz-core = { version = "=0.3.2", default-features = false, features = ["std", "CALayer", "objc2-core-foundation", "objc2-core-graphics"] }
+objc2-quartz-core = { version = "=0.3.2", default-features = false, features = ["std", "CADisplayLink", "CALayer", "CAMediaTimingFunction", "CAMetalLayer", "CATransaction", "objc2-core-foundation", "objc2-core-graphics"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -61,7 +61,7 @@ pub enum Event {
     State(State),
     /// Length of the recording in seconds. Sent when it changes.
     Elapsed(u64),
-    /// The file is complete. The text says why, if the recording ended by itself.
+    /// The file is complete. The text says what went wrong, if anything did.
     Saved(PathBuf, Option<String>),
     /// The recording was moved to the Trash.
     Discarded,
@@ -90,6 +90,7 @@ struct Active {
     running: Running,
     seconds: u64,
     has_microphone: bool,
+    has_camera: bool,
     _awake: Awake,
 }
 
@@ -253,7 +254,7 @@ impl<F: Fn(Event)> Controller<F> {
             (self.send)(match recovered {
                 Recovered::Saved(video) => {
                     let reason = "The app was closed during this recording.";
-                    Event::Saved(video, Some(reason.into()))
+                    Event::Saved(video, Some(ended_early(reason)))
                 }
                 Recovered::Lost => {
                     let message = "The app was closed right after a recording started. Nothing of \
@@ -269,15 +270,23 @@ impl Active {
     fn save(self) -> Event {
         match self.recording.stop() {
             Ok(finished) => {
-                let reason = finished.ended_early.as_ref().map(explain);
+                let problem = match &finished.ended_early {
+                    Some(reason) => Some(ended_early(&explain(reason))),
+                    None if self.has_camera && finished.camera.is_none() => {
+                        Some("The camera sent no pictures.".into())
+                    }
+                    None => None,
+                };
                 // Without its details, the recording is still in the list.
                 let _ = self.running.finish(finished.length);
-                Event::Saved(finished.video, reason)
+                Event::Saved(finished.video, problem)
             }
             Err(error) => {
                 drop(self.running);
                 match library::recover(&self.video) {
-                    Recovered::Saved(video) => Event::Saved(video, Some(explain(&error))),
+                    Recovered::Saved(video) => {
+                        Event::Saved(video, Some(ended_early(&explain(&error))))
+                    }
                     Recovered::Lost => Event::Failed(explain(&error)),
                 }
             }
@@ -289,6 +298,7 @@ impl Active {
 fn open(request: Request) -> Result<Active, String> {
     let settings = request.settings;
     let has_microphone = settings.microphone.is_some();
+    let has_camera = settings.camera.is_some();
     let video = library::new_path().map_err(|e| sentence(&e.to_string()))?;
     let recording = match request.target {
         Target::Display(id) | Target::Area(Area { display: id, .. }) => {
@@ -319,8 +329,13 @@ fn open(request: Request) -> Result<Active, String> {
         running,
         seconds: 0,
         has_microphone,
+        has_camera,
         _awake: Awake::new(),
     })
+}
+
+fn ended_early(reason: &str) -> String {
+    format!("The recording ended early. {reason}")
 }
 
 /// An error as a sentence for the user.

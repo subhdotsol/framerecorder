@@ -1,13 +1,14 @@
 //! The app: its menu bar item, its controls and what they do.
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::mpsc::Sender;
 
-use capture::{Microphone, MicrophonePermission, RecordSettings};
+use capture::{Camera, Codec, Microphone, Permission, RecordSettings, Sense};
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
+use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::*;
 use objc2_foundation::{
@@ -15,47 +16,67 @@ use objc2_foundation::{
 };
 
 use crate::area::{Area, Selection};
-use crate::controller::{self, Command, Event, Request, State, Target, sentence};
+use crate::bubble::Bubble;
+use crate::controller::{self, Command as Order, Event, Request, State, Target, sentence};
+use crate::home::Home;
+use crate::hotkey::HotKey;
 use crate::library;
 use crate::panel::{Panel, View, clock, symbol};
-use crate::recordings::Recordings;
+use crate::settings::{
+    FIXED_POINTER, FORMAT, H264, HIDE_CONTROLS, HOT_KEY, NO_EDITOR, NO_LIBRARY, RATE, SYSTEM_AUDIO,
+    Settings,
+};
 
 const SCREEN_SETTINGS: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
 const MICROPHONE_SETTINGS: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone";
 
+const CAMERA_SETTINGS: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera";
+
 /// Settings that are kept between launches. These are off at first.
 const MICROPHONE: &str = "microphone";
-const SYSTEM_AUDIO: &str = "systemAudio";
-const SHOW_POINTER: &str = "showPointer";
-const HIDE_CONTROLS: &str = "hideControlsFromRecordings";
+const CAMERA: &str = "camera";
 
 /// The ID of the chosen microphone. Not set for the system's default.
 const MICROPHONE_ID: &str = "microphoneID";
+/// The ID of the chosen camera. Not set for the one macOS prefers.
+const CAMERA_ID: &str = "cameraID";
 /// Seconds, as text.
 const COUNTDOWN: &str = "countdown";
 const COUNTDOWNS: [u64; 4] = [0, 3, 5, 10];
 const DEFAULT_COUNTDOWN: u64 = 3;
 
 const MICROPHONE_MENU: &str = "Microphone";
+const CAMERA_MENU: &str = "Camera";
+const COUNTDOWN_MENU: &str = "Countdown";
 
-fn setting(name: &str) -> bool {
+pub fn setting(name: &str) -> bool {
     NSUserDefaults::standardUserDefaults().boolForKey(&NSString::from_str(name))
 }
 
-fn toggle_setting(name: &str) {
-    let value = !setting(name);
+pub fn set_setting(name: &str, value: bool) {
     NSUserDefaults::standardUserDefaults().setBool_forKey(value, &NSString::from_str(name));
 }
 
-fn text_setting(name: &str) -> Option<String> {
+fn toggle_setting(name: &str) {
+    set_setting(name, !setting(name));
+}
+
+/// The ID that a menu item for a microphone or a camera carries.
+fn chosen_id(item: &NSMenuItem) -> Option<String> {
+    let id = item.representedObject()?.downcast::<NSString>().ok()?;
+    Some(id.to_string())
+}
+
+pub fn text_setting(name: &str) -> Option<String> {
     let defaults = NSUserDefaults::standardUserDefaults();
     let text = defaults.stringForKey(&NSString::from_str(name))?;
     Some(text.to_string())
 }
 
-fn set_text_setting(name: &str, text: Option<&str>) {
+pub fn set_text_setting(name: &str, text: Option<&str>) {
     let defaults = NSUserDefaults::standardUserDefaults();
     let name = NSString::from_str(name);
     match text {
@@ -72,7 +93,7 @@ fn countdown() -> u64 {
     chosen.unwrap_or(DEFAULT_COUNTDOWN)
 }
 
-fn open_settings_page(page: &str) {
+pub fn open_settings_page(page: &str) {
     if let Some(url) = NSURL::URLWithString(&NSString::from_str(page)) {
         NSWorkspace::sharedWorkspace().openURL(&url);
     }
@@ -80,11 +101,17 @@ fn open_settings_page(page: &str) {
 
 pub struct Ivars {
     panel: OnceCell<Panel>,
-    recordings: OnceCell<Retained<Recordings>>,
+    home: OnceCell<Retained<Home>>,
+    settings: OnceCell<Retained<Settings>>,
+    hot_key: RefCell<Option<HotKey>>,
+    /// The editors that are open, by their recording.
+    editors: RefCell<Vec<(PathBuf, u32)>>,
+    /// The controls were hidden for an editor, and come back when it is closed.
+    is_hidden_for_editor: Cell<bool>,
     /// The menu of the menu bar item and of the options button.
     menu: OnceCell<Retained<NSMenu>>,
     item: OnceCell<Retained<NSStatusItem>>,
-    commands: OnceCell<Sender<Command>>,
+    commands: OnceCell<Sender<Order>>,
     state: Cell<State>,
     seconds: Cell<u64>,
     has_permission: Cell<bool>,
@@ -93,6 +120,8 @@ pub struct Ivars {
     /// The area that was selected last, to come back to.
     area: Cell<Option<Area>>,
     selection: RefCell<Option<Selection>>,
+    /// The camera and its floating picture, while it is on.
+    bubble: RefCell<Option<Bubble>>,
     message: RefCell<Option<String>>,
     /// The last recording, while the message is about it.
     last: RefCell<Option<PathBuf>>,
@@ -121,7 +150,7 @@ define_class!(
         // Opening the app again brings the controls back.
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
         fn should_handle_reopen(&self, _: &NSApplication, _: bool) -> bool {
-            self.panel().show();
+            self.show_controls();
             false
         }
 
@@ -131,7 +160,7 @@ define_class!(
             if self.ivars().state.get() == State::Idle {
                 return NSApplicationTerminateReply::TerminateNow;
             }
-            self.send(Command::Quit);
+            self.send(Order::Quit);
             NSApplicationTerminateReply::TerminateLater
         }
     }
@@ -143,8 +172,6 @@ define_class!(
             let source = self.panel().source.menu();
             if source.is_some_and(|source| std::ptr::eq(&*source, menu)) {
                 self.fill_source_menu(menu);
-            } else if menu.title().to_string() == MICROPHONE_MENU {
-                self.fill_microphone_menu(menu);
             } else {
                 self.fill_main_menu(menu);
             }
@@ -154,28 +181,24 @@ define_class!(
     impl App {
         #[unsafe(method(toggleRecording:))]
         fn toggle_recording(&self, _: Option<&AnyObject>) {
-            match self.ivars().state.get() {
-                State::Idle => self.start(),
-                State::Starting | State::Saving => {}
-                _ => self.send(Command::Stop),
-            }
+            self.start_or_stop();
         }
 
         #[unsafe(method(stopRecording:))]
         fn stop_recording(&self, _: Option<&AnyObject>) {
-            self.send(Command::Stop);
+            self.send(Order::Stop);
         }
 
         #[unsafe(method(discardRecording:))]
         fn discard_recording(&self, _: Option<&AnyObject>) {
-            self.send(Command::Discard);
+            self.send(Order::Discard);
         }
 
         #[unsafe(method(togglePause:))]
         fn toggle_pause(&self, _: Option<&AnyObject>) {
             match self.ivars().state.get() {
-                State::Recording => self.send(Command::Pause),
-                State::Paused => self.send(Command::Resume),
+                State::Recording => self.send(Order::Pause),
+                State::Paused => self.send(Order::Resume),
                 _ => {}
             }
         }
@@ -194,49 +217,90 @@ define_class!(
             } else {
                 let target = target_of_tag(item.tag());
                 *self.ivars().target.borrow_mut() = (target, item.title().to_string());
+                self.show_target();
             }
         }
 
-        #[unsafe(method(toggleMicrophone:))]
-        fn toggle_microphone(&self, _: Option<&AnyObject>) {
-            if setting(MICROPHONE) {
-                toggle_setting(MICROPHONE);
-                self.update();
-            } else {
-                self.turn_microphone_on();
-            }
+        #[unsafe(method(showMicrophones:))]
+        fn show_microphones(&self, button: &NSButton) {
+            self.open_menu(MICROPHONE_MENU, button);
+        }
+
+        #[unsafe(method(showCameras:))]
+        fn show_cameras(&self, button: &NSButton) {
+            self.open_menu(CAMERA_MENU, button);
+        }
+
+        #[unsafe(method(showCountdowns:))]
+        fn show_countdowns(&self, button: &NSButton) {
+            self.open_menu(COUNTDOWN_MENU, button);
+        }
+
+        #[unsafe(method(turnMicrophoneOff:))]
+        fn turn_microphone_off(&self, _: Option<&AnyObject>) {
+            set_setting(MICROPHONE, false);
+            self.update();
         }
 
         /// The item carries the ID, or nothing for the system's default.
         #[unsafe(method(chooseMicrophone:))]
         fn choose_microphone(&self, item: &NSMenuItem) {
-            let id = item.representedObject();
-            let id = id.and_then(|id| id.downcast::<NSString>().ok());
-            set_text_setting(MICROPHONE_ID, id.map(|id| id.to_string()).as_deref());
-            self.turn_microphone_on();
+            set_text_setting(MICROPHONE_ID, chosen_id(item).as_deref());
+            self.turn_on(Sense::Microphone);
+        }
+
+        #[unsafe(method(turnCameraOff:))]
+        fn turn_camera_off(&self, _: Option<&AnyObject>) {
+            set_setting(CAMERA, false);
+            self.update_camera();
+            self.update();
+        }
+
+        #[unsafe(method(chooseCamera:))]
+        fn choose_camera(&self, item: &NSMenuItem) {
+            set_text_setting(CAMERA_ID, chosen_id(item).as_deref());
+            self.ivars().bubble.take();
+            self.turn_on(Sense::Camera);
         }
 
         #[unsafe(method(chooseCountdown:))]
         fn choose_countdown(&self, item: &NSMenuItem) {
             set_text_setting(COUNTDOWN, Some(&item.tag().to_string()));
+            self.update();
         }
 
         #[unsafe(method(showOptions:))]
         fn show_options(&self, _: Option<&AnyObject>) {
-            self.panel().open_options(self.menu());
+            let menu = NSMenu::new(self.mtm());
+            // Its height is only known once it is filled.
+            self.add_options(&menu);
+            self.panel().open_menu(&menu, &self.panel().options);
         }
 
         #[unsafe(method(showRecordings:))]
         fn show_recordings(&self, _: Option<&AnyObject>) {
-            self.recordings().show();
+            self.home().show();
         }
 
-        #[unsafe(method(playLast:))]
-        fn play_last(&self, _: Option<&AnyObject>) {
-            if let Some(last) = &*self.ivars().last.borrow()
-                && let Some(url) = NSURL::from_file_path(last)
-            {
-                NSWorkspace::sharedWorkspace().openURL(&url);
+        /// Makes room for whatever will be recorded.
+        #[unsafe(method(newRecording:))]
+        fn new_recording(&self, _: Option<&AnyObject>) {
+            self.home().close();
+            self.show_controls();
+        }
+
+        #[unsafe(method(showSettings:))]
+        fn show_settings(&self, _: Option<&AnyObject>) {
+            NSApplication::sharedApplication(self.mtm())
+                .setActivationPolicy(NSApplicationActivationPolicy::Regular);
+            self.settings().show();
+        }
+
+        #[unsafe(method(editLast:))]
+        fn edit_last(&self, _: Option<&AnyObject>) {
+            let last = self.ivars().last.borrow().clone();
+            if let Some(last) = last {
+                self.edit(&last);
             }
         }
 
@@ -253,14 +317,16 @@ define_class!(
                 && let Some(folder) = panel.URL().and_then(|url| url.to_file_path())
             {
                 library::choose_folder(Some(&folder));
-                self.recordings().refresh();
+                self.home().refresh();
+                self.update();
             }
         }
 
         #[unsafe(method(useDefaultFolder:))]
         fn use_default_folder(&self, _: Option<&AnyObject>) {
             library::choose_folder(None);
-            self.recordings().refresh();
+            self.home().refresh();
+            self.update();
         }
 
         #[unsafe(method(toggleAudio:))]
@@ -271,21 +337,23 @@ define_class!(
 
         #[unsafe(method(togglePointer:))]
         fn toggle_pointer(&self, _: Option<&AnyObject>) {
-            toggle_setting(SHOW_POINTER);
+            toggle_setting(FIXED_POINTER);
             self.update();
         }
 
         #[unsafe(method(toggleHiding:))]
         fn toggle_hiding(&self, _: Option<&AnyObject>) {
             toggle_setting(HIDE_CONTROLS);
+            self.update();
         }
 
         #[unsafe(method(toggleControls:))]
         fn toggle_controls(&self, _: Option<&AnyObject>) {
             if self.panel().is_visible() {
                 self.panel().hide();
+                self.update_camera();
             } else {
-                self.panel().show();
+                self.show_controls();
             }
         }
 
@@ -359,17 +427,18 @@ fn screens(mtm: MainThreadMarker) -> Vec<(Target, String)> {
     screens.collect()
 }
 
+/// Runs `action` with the app, if this is its main thread.
+pub fn with<T>(action: impl FnOnce(&App) -> T) -> Option<T> {
+    let mtm = MainThreadMarker::new()?;
+    let delegate = NSApplication::sharedApplication(mtm).delegate()?;
+    let delegate: &AnyObject = (*delegate).as_ref();
+    delegate.downcast_ref::<App>().map(action)
+}
+
 /// Runs `action` with the app on the main thread, soon.
-fn on_main(action: impl FnOnce(&App) + Send + 'static) {
+pub fn on_main(action: impl FnOnce(&App) + Send + 'static) {
     DispatchQueue::main().exec_async(move || {
-        let Some(mtm) = MainThreadMarker::new() else {
-            return;
-        };
-        let delegate = NSApplication::sharedApplication(mtm).delegate();
-        let delegate = delegate.as_deref().map(AsRef::<AnyObject>::as_ref);
-        if let Some(app) = delegate.and_then(|delegate| delegate.downcast_ref::<App>()) {
-            action(app);
-        }
+        with(action);
     });
 }
 
@@ -378,7 +447,11 @@ impl App {
         let main = screens(mtm).into_iter().next();
         let app = Self::alloc(mtm).set_ivars(Ivars {
             panel: OnceCell::new(),
-            recordings: OnceCell::new(),
+            home: OnceCell::new(),
+            settings: OnceCell::new(),
+            hot_key: RefCell::default(),
+            editors: RefCell::default(),
+            is_hidden_for_editor: Cell::default(),
             menu: OnceCell::new(),
             item: OnceCell::new(),
             commands: OnceCell::new(),
@@ -388,6 +461,7 @@ impl App {
             target: RefCell::new(main.unwrap_or((Target::Display(0), "No display".into()))),
             area: Cell::default(),
             selection: RefCell::default(),
+            bubble: RefCell::default(),
             message: RefCell::default(),
             last: RefCell::default(),
         });
@@ -400,9 +474,117 @@ impl App {
         ivars.panel.get_or_init(|| Panel::new(self, self.mtm()))
     }
 
-    fn recordings(&self) -> &Recordings {
-        let recordings = &self.ivars().recordings;
-        recordings.get_or_init(|| Recordings::new(self.mtm()))
+    /// Whether an editor for `video` is open.
+    pub fn is_editing(&self, video: &Path) -> bool {
+        let editors = self.ivars().editors.borrow();
+        editors.iter().any(|(file, _)| file == video)
+    }
+
+    /// Opens the editor in its own process, or brings the one for `video` to the front.
+    pub fn edit(&self, video: &Path) {
+        let editors = &mut *self.ivars().editors.borrow_mut();
+        if let Some((_, editor)) = editors.iter().find(|(file, _)| file == video) {
+            let running =
+                NSRunningApplication::runningApplicationWithProcessIdentifier(*editor as i32);
+            if let Some(running) = running {
+                running.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
+            }
+            return;
+        }
+        let started = std::env::current_exe()
+            .and_then(|program| Command::new(program).arg("--edit").arg(video).spawn());
+        match started {
+            Ok(mut editor) => {
+                let id = editor.id();
+                editors.push((video.into(), id));
+                std::thread::spawn(move || {
+                    let _ = editor.wait();
+                    on_main(move |app| app.editor_closed(id));
+                });
+            }
+            Err(error) => self.say(format!("The editor could not be opened: {error}."), None),
+        }
+    }
+
+    fn editor_closed(&self, id: u32) {
+        let is_last = {
+            let editors = &mut *self.ivars().editors.borrow_mut();
+            editors.retain(|(_, editor)| *editor != id);
+            editors.is_empty()
+        };
+        if is_last && self.ivars().is_hidden_for_editor.take() {
+            self.show_controls();
+        }
+    }
+
+    /// Goes straight from a recording to its editor. The controls would cover its timeline.
+    fn edit_new(&self, video: &Path) {
+        self.say(None, None);
+        self.panel().hide();
+        self.update_camera();
+        self.ivars().is_hidden_for_editor.set(true);
+        self.edit(video);
+    }
+
+    pub fn settings(&self) -> &Settings {
+        let settings = &self.ivars().settings;
+        settings.get_or_init(|| Settings::new(self.mtm()))
+    }
+
+    /// Without a window, the app lives in the menu bar only.
+    pub fn windows_changed(&self) {
+        if !self.home().is_visible() && !self.settings().is_visible() {
+            NSApplication::sharedApplication(self.mtm())
+                .setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        }
+    }
+
+    /// Applies what was changed in the settings window. Says whether all of it worked.
+    pub fn settings_changed(&self) -> bool {
+        self.update_controls();
+        let wants_key = setting(HOT_KEY);
+        let hot_key = &mut *self.ivars().hot_key.borrow_mut();
+        if !wants_key {
+            *hot_key = None;
+        } else if hot_key.is_none() {
+            *hot_key = HotKey::new();
+            if hot_key.is_none() {
+                set_setting(HOT_KEY, false);
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn start_or_stop(&self) {
+        match self.ivars().state.get() {
+            State::Idle => self.start(),
+            State::Starting | State::Saving => {}
+            _ => self.send(Order::Stop),
+        }
+    }
+
+    pub fn countdown_menu(&self) -> Retained<NSMenu> {
+        let menu = NSMenu::new(self.mtm());
+        self.fill_countdown_menu(&menu);
+        menu
+    }
+
+    pub fn microphone_menu(&self) -> Retained<NSMenu> {
+        let menu = NSMenu::new(self.mtm());
+        self.fill_microphone_menu(&menu);
+        menu
+    }
+
+    pub fn camera_menu(&self) -> Retained<NSMenu> {
+        let menu = NSMenu::new(self.mtm());
+        self.fill_camera_menu(&menu);
+        menu
+    }
+
+    pub fn home(&self) -> &Home {
+        let home = &self.ivars().home;
+        home.get_or_init(|| Home::new(self.mtm()))
     }
 
     fn menu(&self) -> &NSMenu {
@@ -414,29 +596,68 @@ impl App {
     }
 
     /// Asks for the permission if necessary.
-    fn turn_microphone_on(&self) {
-        match capture::microphone_permission() {
-            MicrophonePermission::Allowed => {
-                if !setting(MICROPHONE) {
-                    toggle_setting(MICROPHONE);
-                }
+    fn turn_on(&self, sense: Sense) {
+        let (name, what, settings) = match sense {
+            Sense::Microphone => (MICROPHONE, "microphone", MICROPHONE_SETTINGS),
+            Sense::Camera => (CAMERA, "camera", CAMERA_SETTINGS),
+        };
+        match sense.permission() {
+            Permission::Allowed => {
+                set_setting(name, true);
                 self.say(None, None);
+                self.update_camera();
             }
-            MicrophonePermission::NotAsked => capture::request_microphone(|_| {
-                on_main(App::turn_microphone_on);
-            }),
-            MicrophonePermission::Refused => {
-                if setting(MICROPHONE) {
-                    toggle_setting(MICROPHONE);
-                }
-                let message = "Allow the microphone for Frame Recorder in System Settings.";
-                self.say(message.to_string(), None);
-                open_settings_page(MICROPHONE_SETTINGS);
+            Permission::NotAsked => {
+                sense.request(move |_| on_main(move |app| app.turn_on(sense)));
+            }
+            Permission::Refused => {
+                set_setting(name, false);
+                self.say(
+                    format!("Allow the {what} for Frame Recorder in System Settings."),
+                    None,
+                );
+                open_settings_page(settings);
             }
         }
     }
 
-    fn send(&self, command: Command) {
+    /// Turns the camera on or off. It is only on while its picture can be seen or is recorded.
+    fn update_camera(&self) {
+        let is_used = self.panel().is_visible() || self.ivars().state.get() != State::Idle;
+        let is_on = setting(CAMERA) && is_used && Sense::Camera.permission() == Permission::Allowed;
+        if !is_on {
+            self.ivars().bubble.take();
+        } else if self.ivars().bubble.borrow().is_none() {
+            match Camera::start(text_setting(CAMERA_ID).as_deref()) {
+                Ok(camera) => {
+                    let bubble = Bubble::new(camera, self.mtm());
+                    *self.ivars().bubble.borrow_mut() = Some(bubble);
+                }
+                Err(reason) => {
+                    set_setting(CAMERA, false);
+                    self.say(sentence(&reason), None);
+                }
+            }
+        }
+    }
+
+    fn show_controls(&self) {
+        self.panel().show();
+        self.update_camera();
+    }
+
+    fn open_menu(&self, title: &str, button: &NSButton) {
+        let menu = NSMenu::initWithTitle(NSMenu::alloc(self.mtm()), &NSString::from_str(title));
+        // Filled right away, because its height is needed to put it above the button.
+        match title {
+            MICROPHONE_MENU => self.fill_microphone_menu(&menu),
+            CAMERA_MENU => self.fill_camera_menu(&menu),
+            _ => self.fill_countdown_menu(&menu),
+        }
+        self.panel().open_menu(&menu, button);
+    }
+
+    fn send(&self, command: Order) {
         let commands = self
             .ivars()
             .commands
@@ -460,7 +681,14 @@ impl App {
             app.add_menu_bar_item();
             app.add_shortcuts();
             app.check_permission();
-            app.send(Command::Recover);
+            app.update_camera();
+            if !setting(NO_LIBRARY) {
+                app.home().show();
+            }
+            if setting(HOT_KEY) {
+                app.settings_changed();
+            }
+            app.send(Order::Recover);
         });
     }
 
@@ -474,13 +702,13 @@ impl App {
         self.update_menu_bar_item();
     }
 
-    /// The keyboard shortcuts of the recordings window. This menu itself is never seen, because the
-    /// app has no Dock icon.
+    /// The menu of the library window, with its keyboard shortcuts.
     fn add_shortcuts(&self) {
         let mtm = self.mtm();
         let bar = NSMenu::new(mtm);
         let menu = self.add_submenu(&bar, "Frame Recorder");
         for (title, action, key) in [
+            ("Settings…", sel!(showSettings:), ","),
             ("Quit", sel!(terminate:), "q"),
             ("Close", sel!(performClose:), "w"),
             ("Play", sel!(playRecording:), "o"),
@@ -543,15 +771,31 @@ impl App {
         self.say(None, None);
         let microphone = setting(MICROPHONE)
             .then(|| text_setting(MICROPHONE_ID).map_or(Microphone::Default, Microphone::Device));
+        let camera = self
+            .ivars()
+            .bubble
+            .borrow()
+            .as_ref()
+            .map(|b| b.camera.clone());
         let settings = RecordSettings {
             microphone,
             system_audio: setting(SYSTEM_AUDIO),
-            show_cursor: setting(SHOW_POINTER),
-            hide_app: setting(HIDE_CONTROLS),
+            show_cursor: setting(FIXED_POINTER),
+            // The floating picture would be in the video as well as in its own file.
+            hide_app: setting(HIDE_CONTROLS) || camera.is_some(),
+            camera,
+            codec: match text_setting(FORMAT).as_deref() {
+                Some(H264) => Codec::H264,
+                _ => Codec::Hevc,
+            },
             ..RecordSettings::default()
         };
+        let mut settings = settings;
+        if text_setting(RATE).as_deref() == Some("30") {
+            settings.capture.fps = 30;
+        }
         let (target, name) = self.ivars().target.borrow().clone();
-        self.send(Command::Start(Request {
+        self.send(Order::Start(Request {
             target,
             name,
             settings,
@@ -565,6 +809,7 @@ impl App {
             Event::State(state) => {
                 ivars.state.set(state);
                 self.update();
+                self.update_camera();
             }
             Event::Elapsed(seconds) => {
                 ivars.seconds.set(seconds);
@@ -574,16 +819,17 @@ impl App {
             }
             Event::Saved(file, reason) => {
                 let name = file.file_stem().unwrap_or_default().to_string_lossy();
-                let message = match reason {
-                    None => format!("Saved {name}"),
-                    Some(reason) => format!("The recording ended early. {reason} Saved {name}"),
-                };
-                self.say(message, Some(file));
-                self.recordings().refresh();
+                match reason {
+                    // Nothing to tell, so the video itself comes next.
+                    None if !setting(NO_EDITOR) => self.edit_new(&file),
+                    None => self.say(format!("Saved {name}"), Some(file)),
+                    Some(problem) => self.say(format!("{problem} Saved {name}"), Some(file)),
+                }
+                self.home().refresh();
             }
             Event::Discarded => {
                 self.say("Moved the recording to the Trash.".to_string(), None);
-                self.recordings().refresh();
+                self.home().refresh();
             }
             Event::Warning(warning) => self.say(warning, None),
             Event::Failed(reason) => self.say(reason, None),
@@ -602,11 +848,21 @@ impl App {
         *self.ivars().last.borrow_mut() = recording;
         self.update();
         if has_message {
-            self.panel().show();
+            self.show_controls();
         }
     }
 
     fn update(&self) {
+        self.update_controls();
+        if let Some(settings) = self.ivars().settings.get()
+            && settings.is_visible()
+        {
+            // Later, because one of its own menus may be what caused this.
+            on_main(|app| app.settings().refresh());
+        }
+    }
+
+    fn update_controls(&self) {
         let ivars = self.ivars();
         self.panel().update(&View {
             state: ivars.state.get(),
@@ -614,7 +870,8 @@ impl App {
             seconds: ivars.seconds.get(),
             microphone: setting(MICROPHONE),
             system_audio: setting(SYSTEM_AUDIO),
-            show_pointer: setting(SHOW_POINTER),
+            camera: setting(CAMERA),
+            countdown: countdown(),
             message: ivars.message.borrow().as_deref(),
             has_recording: ivars.last.borrow().is_some(),
         });
@@ -639,12 +896,7 @@ impl App {
         button.setTitle(&NSString::from_str(&title));
     }
 
-    fn add_item(
-        &self,
-        menu: &NSMenu,
-        title: &str,
-        action: Option<objc2::runtime::Sel>,
-    ) -> Retained<NSMenuItem> {
+    fn add_item(&self, menu: &NSMenu, title: &str, action: Option<Sel>) -> Retained<NSMenuItem> {
         // SAFETY: `self` implements every action used here, and lives as long as the app.
         unsafe {
             let title = NSString::from_str(title);
@@ -681,41 +933,40 @@ impl App {
             }
         }
         menu.addItem(&NSMenuItem::separatorItem(self.mtm()));
-        self.add_item(menu, "Recordings…", Some(sel!(showRecordings:)));
-        let folder = self.add_submenu(menu, "Recordings Folder");
-        self.add_item(&folder, "Open in Finder", Some(sel!(openFolder:)));
-        self.add_item(&folder, "Choose…", Some(sel!(chooseFolder:)));
-        self.add_item(&folder, "Use Movies Folder", Some(sel!(useDefaultFolder:)));
-        // Filled when it opens, because looking for microphones takes a moment.
-        let microphone = self.add_submenu(menu, MICROPHONE_MENU);
-        microphone.setDelegate(Some(ProtocolObject::from_ref(self)));
-        let countdowns = self.add_submenu(menu, "Countdown");
-        for seconds in COUNTDOWNS {
-            let title = match seconds {
-                0 => "Off".into(),
-                _ => format!("{seconds} Seconds"),
-            };
-            let item = self.add_item(&countdowns, &title, Some(sel!(chooseCountdown:)));
-            item.setTag(seconds as isize);
-            if seconds == countdown() {
-                item.setState(NSControlStateValueOn);
-            }
-        }
-        menu.addItem(&NSMenuItem::separatorItem(self.mtm()));
+        self.add_item(menu, "Library…", Some(sel!(showRecordings:)));
         let title = if self.panel().is_visible() {
             "Hide Controls"
         } else {
             "Show Controls"
         };
         self.add_item(menu, title, Some(sel!(toggleControls:)));
+        menu.addItem(&NSMenuItem::separatorItem(self.mtm()));
+        self.add_options(menu);
+    }
+
+    /// What has no button of its own in the controls.
+    fn add_options(&self, menu: &NSMenu) {
+        let folder = self.add_submenu(menu, "Recordings Folder");
+        self.add_item(&folder, "Open in Finder", Some(sel!(openFolder:)));
+        self.add_item(&folder, "Choose…", Some(sel!(chooseFolder:)));
+        self.add_item(&folder, "Use Movies Folder", Some(sel!(useDefaultFolder:)));
         // Takes effect with the next recording.
-        let can_change = state == State::Idle;
+        let can_change = self.ivars().state.get() == State::Idle;
         let action = can_change.then_some(sel!(toggleHiding:));
         let hide = self.add_item(menu, "Hide Controls from Recordings", action);
         if setting(HIDE_CONTROLS) {
             hide.setState(NSControlStateValueOn);
         }
+        let action = can_change.then_some(sel!(togglePointer:));
+        let pointer = self.add_item(menu, "Pointer Fixed in the Video", action);
+        pointer.setToolTip(Some(ns_string!(
+            "Off keeps the pointer separate, so that it can be changed or hidden afterwards"
+        )));
+        if setting(FIXED_POINTER) {
+            pointer.setState(NSControlStateValueOn);
+        }
         menu.addItem(&NSMenuItem::separatorItem(self.mtm()));
+        self.add_item(menu, "Settings…", Some(sel!(showSettings:)));
         self.add_item(menu, "Quit Frame Recorder", Some(sel!(terminate:)));
     }
 
@@ -727,22 +978,56 @@ impl App {
     }
 
     fn fill_microphone_menu(&self, menu: &NSMenu) {
+        let actions = [sel!(turnMicrophoneOff:), sel!(chooseMicrophone:)];
+        let devices = capture::microphones();
+        self.fill_device_menu(menu, devices, actions, (MICROPHONE, MICROPHONE_ID));
+    }
+
+    fn fill_camera_menu(&self, menu: &NSMenu) {
+        let actions = [sel!(turnCameraOff:), sel!(chooseCamera:)];
+        self.fill_device_menu(menu, capture::cameras(), actions, (CAMERA, CAMERA_ID));
+    }
+
+    fn fill_device_menu(
+        &self,
+        menu: &NSMenu,
+        devices: Vec<(String, String)>,
+        [turn_off, choose]: [Sel; 2],
+        (is_on, chosen): (&str, &str),
+    ) {
         menu.removeAllItems();
-        let chosen = text_setting(MICROPHONE_ID);
-        let is_on = setting(MICROPHONE);
-        let add = |title: &str, id: Option<&str>| {
-            let item = self.add_item(menu, title, Some(sel!(chooseMicrophone:)));
-            if let Some(id) = id {
-                // SAFETY: a string, as `chooseMicrophone:` expects.
-                unsafe { item.setRepresentedObject(Some(&NSString::from_str(id))) };
-            }
-            if is_on && id == chosen.as_deref() {
+        // A camera cannot be changed while it is being recorded.
+        let can_change = self.ivars().state.get() == State::Idle;
+        let (is_on, chosen) = (setting(is_on), text_setting(chosen));
+        let add = |title: &str, action: Sel, is_chosen: bool| {
+            let item = self.add_item(menu, title, can_change.then_some(action));
+            if is_chosen {
                 item.setState(NSControlStateValueOn);
             }
+            item
         };
-        add("System Default", None);
-        for (id, name) in capture::microphones() {
-            add(&name, Some(&id));
+        add("Off", turn_off, !is_on);
+        menu.addItem(&NSMenuItem::separatorItem(self.mtm()));
+        add("System Default", choose, is_on && chosen.is_none());
+        for (id, name) in devices {
+            let item = add(&name, choose, is_on && chosen.as_ref() == Some(&id));
+            // SAFETY: a string, as both actions expect.
+            unsafe { item.setRepresentedObject(Some(&NSString::from_str(&id))) };
+        }
+    }
+
+    fn fill_countdown_menu(&self, menu: &NSMenu) {
+        menu.removeAllItems();
+        for seconds in COUNTDOWNS {
+            let title = match seconds {
+                0 => "Off".into(),
+                _ => format!("{seconds} Seconds"),
+            };
+            let item = self.add_item(menu, &title, Some(sel!(chooseCountdown:)));
+            item.setTag(seconds as isize);
+            if seconds == countdown() {
+                item.setState(NSControlStateValueOn);
+            }
         }
     }
 
@@ -842,7 +1127,14 @@ impl App {
         if let Some(menu) = source.menu() {
             let item = self.add_item(&menu, name, None);
             item.setTag(tag_of_target(*target));
+            let icon = match target {
+                Target::Display(_) => "display",
+                Target::Window(_) => "macwindow",
+                Target::Area(_) => "rectangle.dashed",
+            };
+            item.setImage(Some(&symbol(icon, "")));
         }
+        self.panel().fit();
     }
 
     /// macOS applies a new screen recording permission only to a new process.
@@ -855,11 +1147,8 @@ impl App {
             .ancestors()
             .find(|path| path.extension().is_some_and(|e| e == "app"));
         let started = match bundle {
-            Some(bundle) => std::process::Command::new("/usr/bin/open")
-                .arg("-n")
-                .arg(bundle)
-                .spawn(),
-            None => std::process::Command::new(program).spawn(),
+            Some(bundle) => Command::new("/usr/bin/open").arg("-n").arg(bundle).spawn(),
+            None => Command::new(program).spawn(),
         };
         match started {
             Ok(_) => NSApplication::sharedApplication(self.mtm()).terminate(None),

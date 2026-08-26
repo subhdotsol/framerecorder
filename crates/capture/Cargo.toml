@@ -11,6 +11,7 @@ publish.workspace = true
 # Already used by screencapturekit. Needed directly for display modes.
 apple-cf = "=0.12.0"
 block2 = "0.6"
+dispatch2 = "0.3"
 # Free disk space.
 libc = { version = "0.2", default-features = false }
 # `exception`: AVAssetWriter throws when a file fails between our check and our write.
@@ -18,7 +19,7 @@ objc2 = { version = "=0.6.5", default-features = false, features = ["std", "exce
 # The system cursor's shape, for the cursor log.
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSCursor", "NSGraphicsContext", "NSImage", "NSImageRep", "objc2-core-graphics"] }
 # Writes the files and lists microphones.
-objc2-av-foundation = { version = "=0.3.2", default-features = false, features = ["std", "AVAsset", "AVAssetTrack", "AVAssetWriter", "AVAssetWriterInput", "AVAsynchronousKeyValueLoading", "AVCaptureDevice", "AVMediaFormat", "AVVideoSettings", "block2", "objc2-core-media", "objc2-core-video"] }
+objc2-av-foundation = { version = "=0.3.2", default-features = false, features = ["std", "AVAsset", "AVAssetTrack", "AVAssetWriter", "AVAssetWriterInput", "AVAsynchronousKeyValueLoading", "AVAnimation", "AVCaptureDevice", "AVCaptureInput", "AVCaptureOutputBase", "AVCaptureSession", "AVCaptureSessionPreset", "AVCaptureVideoDataOutput", "AVCaptureVideoPreviewLayer", "dispatch2", "objc2-quartz-core", "AVMediaFormat", "AVVideoSettings", "block2", "objc2-core-media", "objc2-core-video"] }
 # Converts microphone sound to 48 kHz.
 objc2-avf-audio = { version = "=0.3.2", default-features = false, features = ["std", "AVAudioBuffer", "AVAudioConverter", "AVAudioFormat", "AVAudioTypes", "block2", "objc2-core-audio-types"] }
 objc2-core-audio-types = { version = "=0.3.2", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
@@ -26,7 +27,8 @@ objc2-core-foundation = { version = "=0.3.2", default-features = false, features
 objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["std", "CGBitmapContext", "CGContext", "CGImage"] }
 objc2-core-media = { version = "=0.3.2", default-features = false, features = ["std", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime", "objc2-core-audio-types", "objc2-core-video"] }
 objc2-core-video = { version = "=0.3.2", default-features = false, features = ["std", "CVBuffer", "CVImageBuffer", "CVPixelBuffer"] }
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSEnumerator", "NSError", "NSString", "NSURL", "NSValue"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSEnumerator", "NSError", "NSProcessInfo", "NSString", "NSURL", "NSValue"] }
+media = { path = "../media" }
 screencapturekit = { version = "=12.0.2", features = ["macos_15_0"] }
 
 [dev-dependencies]

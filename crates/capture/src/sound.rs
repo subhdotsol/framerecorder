@@ -29,9 +29,7 @@ use objc2_core_media::{
 use objc2_foundation::{NSDictionary, NSNumber, NSString};
 use screencapturekit::prelude::CMSampleBuffer as Sample;
 
-use crate::writer::{
-    Reason, SECOND, create_writer, finish_writer, guarded, settings, start_writer, time,
-};
+use media::{Reason, SECOND, create_writer, finish_writer, guarded, settings, start_writer, time};
 
 const RATE: i64 = 48_000;
 const CHANNELS: usize = 2;

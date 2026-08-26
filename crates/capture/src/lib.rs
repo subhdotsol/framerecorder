@@ -1,7 +1,9 @@
 //! Screen capture through ScreenCaptureKit: displays, windows, recording and the cursor log.
 
+mod camera;
 mod cursor;
 mod microphone;
+mod permission;
 mod record;
 mod shape;
 mod sound;
@@ -16,10 +18,11 @@ use apple_cf::cg::Display as SystemDisplay;
 use screencapturekit::error::SCError;
 use screencapturekit::prelude::*;
 
-pub use microphone::{
-    Microphone, MicrophonePermission, microphone_permission, microphones, request_microphone,
-};
-pub use record::{Codec, Finished, RecordSettings, Recording};
+pub use camera::{Camera, cameras};
+pub use media::Codec;
+pub use microphone::{Microphone, microphones};
+pub use permission::{Permission, Sense};
+pub use record::{Finished, RecordSettings, Recording};
 pub use screencapturekit::cm::SCFrameStatus as FrameStatus;
 pub use screencapturekit::prelude::{
     CGRect as Rect, CMSampleBuffer as Frame, CMSampleBufferSCExt as FrameExt,
@@ -338,7 +341,7 @@ impl Plan {
 
 /// How long a finished video is, or `None` if it cannot be played.
 pub fn video_length(path: &Path) -> Option<Duration> {
-    writer::video_length(path)
+    media::video_length(path)
 }
 
 /// A running capture that hands over each frame. Nothing is saved.

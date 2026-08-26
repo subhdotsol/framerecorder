@@ -1,18 +1,26 @@
 //! The floating controls. This only builds and updates views. Decisions are made in `app`.
 
+use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Sel};
-use objc2::{MainThreadMarker, MainThreadOnly, sel};
+use objc2::runtime::{AnyObject, Bool, Sel};
+use objc2::{MainThreadMarker, MainThreadOnly, Message, sel};
 use objc2_app_kit::*;
-use objc2_foundation::{NSArray, NSEdgeInsets, NSPoint, NSRect, NSSize, NSString, ns_string};
+use objc2_foundation::{
+    NSArray, NSDictionary, NSEdgeInsets, NSPoint, NSRect, NSSize, NSString, ns_string,
+};
 
 use crate::controller::State;
 
-const MARGIN: f64 = 12.0;
-const SPACING: f64 = 10.0;
-const CORNER_RADIUS: f64 = 14.0;
-const ICON_SIZE: f64 = 15.0;
-const SOURCE_WIDTH: f64 = 220.0;
+const MARGIN: f64 = 9.0;
+const SPACING: f64 = 14.0;
+/// Half the height of a single row, which makes it a pill.
+const CORNER_RADIUS: f64 = 27.0;
+const ICON_SIZE: f64 = 16.0;
+/// The round button that starts and stops.
+const RECORD_SIZE: f64 = 36.0;
+const DIVIDER_HEIGHT: f64 = 24.0;
+/// Longer names are cut.
+const SOURCE_WIDTH: f64 = 190.0;
 /// Longer messages wrap.
 const MESSAGE_WIDTH: f64 = 340.0;
 /// Distance from the bottom of the screen.
@@ -25,7 +33,9 @@ pub struct View<'a> {
     pub seconds: u64,
     pub microphone: bool,
     pub system_audio: bool,
-    pub show_pointer: bool,
+    pub camera: bool,
+    /// Seconds before a recording starts.
+    pub countdown: u64,
     pub message: Option<&'a str>,
     /// Whether the message is about a recording that can be played.
     pub has_recording: bool,
@@ -34,12 +44,15 @@ pub struct View<'a> {
 pub struct Panel {
     window: Retained<NSPanel>,
     content: Retained<NSStackView>,
+    controls: Retained<NSStackView>,
     pub source: Retained<NSPopUpButton>,
-    microphone: Retained<NSButton>,
+    pub microphone: Retained<NSButton>,
     audio: Retained<NSButton>,
-    pointer: Retained<NSButton>,
-    options: Retained<NSButton>,
-    record: Retained<NSButton>,
+    pub camera: Retained<NSButton>,
+    pub countdown: Retained<NSButton>,
+    /// Only there while nothing is recorded.
+    idle: Vec<Retained<NSView>>,
+    pub options: Retained<NSButton>,
     time: Retained<NSTextField>,
     pause: Retained<NSButton>,
     resume: Retained<NSButton>,
@@ -49,7 +62,7 @@ pub struct Panel {
     permission: Retained<NSStackView>,
     message_row: Retained<NSStackView>,
     message: Retained<NSTextField>,
-    play: Retained<NSButton>,
+    edit: Retained<NSButton>,
     show_all: Retained<NSButton>,
 }
 
@@ -62,16 +75,102 @@ pub fn symbol(name: &str, description: &str) -> Retained<NSImage> {
     .unwrap_or_default()
 }
 
-/// A symbol that stays red on a normal button, which ignores tints.
-fn red_symbol(name: &str) -> Retained<NSImage> {
-    let red = NSColor::systemRedColor();
-    let color = NSImageSymbolConfiguration::configurationWithHierarchicalColor(&red);
-    let image = symbol(name, "");
-    image.imageWithSymbolConfiguration(&color).unwrap_or(image)
+/// Moves text away from the round end of the controls.
+fn inset(left: f64) -> NSEdgeInsets {
+    NSEdgeInsets {
+        top: 0.0,
+        left,
+        bottom: 0.0,
+        right: 0.0,
+    }
+}
+
+/// A picture that is drawn when it is needed, sharp on every screen.
+fn picture(side: f64, draw: impl Fn(NSRect) + 'static) -> Retained<NSImage> {
+    let draw = RcBlock::new(move |rect: NSRect| {
+        draw(rect);
+        Bool::YES
+    });
+    NSImage::imageWithSize_flipped_drawingHandler(NSSize::new(side, side), false, &draw)
+}
+
+/// `part` of the size of `rect`, in its middle.
+fn middle(rect: NSRect, part: f64) -> NSRect {
+    let size = NSSize::new(rect.size.width * part, rect.size.height * part);
+    let x = rect.origin.x + (rect.size.width - size.width) / 2.0;
+    let y = rect.origin.y + (rect.size.height - size.height) / 2.0;
+    NSRect::new(NSPoint::new(x, y), size)
+}
+
+/// A red circle with a white dot, or with a white square to stop.
+fn record_image(is_stop: bool) -> Retained<NSImage> {
+    let image = picture(RECORD_SIZE, move |rect| {
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.87, 0.27, 0.25, 1.0).setFill();
+        NSBezierPath::bezierPathWithOvalInRect(rect).fill();
+        NSColor::whiteColor().setFill();
+        if is_stop {
+            let square = middle(rect, 0.34);
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(square, 2.5, 2.5).fill();
+        } else {
+            NSBezierPath::bezierPathWithOvalInRect(middle(rect, 0.4)).fill();
+        }
+    });
+    let name = if is_stop { "Stop" } else { "Record" };
+    image.setAccessibilityDescription(Some(&NSString::from_str(name)));
+    image
+}
+
+/// A stopwatch with the seconds in it, tinted by its button.
+fn countdown_image(seconds: u64) -> Retained<NSImage> {
+    let image = picture(22.0, move |rect| {
+        NSColor::blackColor().set();
+        let face = NSRect::new(NSPoint::new(3.0, 1.0), NSSize::new(16.0, 16.0));
+        let circle = NSBezierPath::bezierPathWithOvalInRect(face);
+        circle.setLineWidth(1.6);
+        circle.stroke();
+        for (x, y, width, height) in [(8.5, 19.5, 5.0, 1.6), (10.2, 17.0, 1.6, 3.0)] {
+            NSRectFill(NSRect::new(NSPoint::new(x, y), NSSize::new(width, height)));
+        }
+        let text = NSString::from_str(&match seconds {
+            0 => "–".into(),
+            _ => seconds.to_string(),
+        });
+        // SAFETY: constants, with the type that AppKit documents for the key.
+        unsafe {
+            let size = if seconds < 10 { 10.0 } else { 8.5 };
+            let font = NSFont::systemFontOfSize_weight(size, NSFontWeightBold);
+            let attributes = NSDictionary::from_slices(&[NSFontAttributeName], &[font.as_ref()]);
+            let size = text.sizeWithAttributes(Some(&attributes));
+            let x = rect.size.width / 2.0 - size.width / 2.0;
+            let y = 9.0 - size.height / 2.0;
+            text.drawAtPoint_withAttributes(NSPoint::new(x, y), Some(&attributes));
+        }
+    });
+    image.setTemplate(true);
+    let text = format!("Countdown {seconds}");
+    image.setAccessibilityDescription(Some(&NSString::from_str(&text)));
+    image
+}
+
+/// A thin line between two groups of controls.
+fn divider(mtm: MainThreadMarker) -> Retained<NSView> {
+    let line = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
+    line.setWantsLayer(true);
+    if let Some(layer) = line.layer() {
+        let color = NSColor::colorWithWhite_alpha(1.0, 0.12);
+        layer.setBackgroundColor(Some(&color.CGColor()));
+    }
+    line.widthAnchor()
+        .constraintEqualToConstant(1.0)
+        .setActive(true);
+    line.heightAnchor()
+        .constraintEqualToConstant(DIVIDER_HEIGHT)
+        .setActive(true);
+    line
 }
 
 /// A symbol for a button without a title, which needs to be larger.
-fn icon_symbol(name: &str, description: &str) -> Retained<NSImage> {
+pub fn icon_symbol(name: &str, description: &str) -> Retained<NSImage> {
     // SAFETY: a constant.
     let weight = unsafe { NSFontWeightMedium };
     let size = NSImageSymbolConfiguration::configurationWithPointSize_weight(ICON_SIZE, weight);
@@ -125,10 +224,12 @@ impl Panel {
             button
         };
         let row = NSUserInterfaceLayoutOrientation::Horizontal;
+        // SAFETY: a constant.
+        let weight = unsafe { NSFontWeightMedium };
 
         let close = icon(
             &symbol("xmark", "Hide controls"),
-            "Hide controls. They stay available in the menu bar.",
+            "Hide controls. They stay in the menu bar.",
             sel!(toggleControls:),
         );
         close.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
@@ -140,52 +241,69 @@ impl Panel {
             source.setTarget(Some(target));
             source.setAction(Some(sel!(chooseSource:)));
         }
+        source.setBordered(false);
+        source.setFont(Some(&NSFont::systemFontOfSize_weight(14.0, weight)));
+        if let Some(cell) = source.cell()
+            && let Ok(cell) = cell.downcast::<NSPopUpButtonCell>()
+        {
+            cell.setArrowPosition(NSPopUpArrowPosition::NoArrow);
+            cell.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        }
         source
             .widthAnchor()
-            .constraintEqualToConstant(SOURCE_WIDTH)
+            .constraintLessThanOrEqualToConstant(SOURCE_WIDTH)
             .setActive(true);
         let microphone = icon(
             &icon_symbol("mic.fill", "Microphone"),
-            "Record the microphone",
-            sel!(toggleMicrophone:),
+            "Microphone",
+            sel!(showMicrophones:),
         );
         let audio = icon(
             &icon_symbol("speaker.wave.2.fill", "System audio"),
             "Record the sound of the Mac",
             sel!(toggleAudio:),
         );
-        let pointer = icon(
-            &icon_symbol("cursorarrow", "Pointer"),
-            "Show the pointer in the video",
-            sel!(togglePointer:),
+        let camera = icon(
+            &icon_symbol("video.fill", "Camera"),
+            "Camera",
+            sel!(showCameras:),
         );
+        let countdown = icon(&countdown_image(0), "Countdown", sel!(showCountdowns:));
+        let home = icon(
+            &icon_symbol("house.fill", "Library"),
+            "Library",
+            sel!(showRecordings:),
+        );
+        home.setContentTintColor(Some(&NSColor::labelColor()));
         let options = icon(
             &icon_symbol("ellipsis.circle", "Options"),
             "Options",
             sel!(showOptions:),
         );
         options.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
-        let record = button(
-            "Record",
-            Some(&red_symbol("record.circle.fill")),
-            sel!(toggleRecording:),
-        );
+        let record = icon(&record_image(false), "Record", sel!(toggleRecording:));
 
         let time = NSTextField::labelWithString(ns_string!("0:00"), mtm);
-        // SAFETY: a constant.
-        let weight = unsafe { NSFontWeightMedium };
         time.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
             15.0, weight,
         )));
-        let pause = button("Pause", Some(&symbol("pause.fill", "")), sel!(togglePause:));
-        let resume = button("Resume", Some(&symbol("play.fill", "")), sel!(togglePause:));
+        let pause = icon(
+            &icon_symbol("pause.fill", "Pause"),
+            "Pause",
+            sel!(togglePause:),
+        );
+        let resume = icon(
+            &icon_symbol("play.fill", "Resume"),
+            "Resume",
+            sel!(togglePause:),
+        );
         let discard = icon(
             &icon_symbol("trash", "Discard"),
             "Stop and move this recording to the Trash",
             sel!(discardRecording:),
         );
         let cancel = button("Cancel", None, sel!(stopRecording:));
-        let stop = button("Stop", Some(&red_symbol("stop.fill")), sel!(stopRecording:));
+        let stop = icon(&record_image(true), "Stop", sel!(stopRecording:));
 
         let ask = NSTextField::labelWithString(ns_string!("Allow screen recording to start."), mtm);
         let settings = button("Open Settings", None, sel!(openSettings:));
@@ -195,23 +313,44 @@ impl Panel {
         )));
         let permission = stack(&[&ask, &settings, &reopen], row, mtm);
 
-        let controls: [&NSView; 14] = [
-            &close,
+        let (first, second) = (divider(mtm), divider(mtm));
+        let controls: [&NSView; 18] = [
+            &record,
+            &stop,
             &source,
+            &permission,
+            &time,
+            &first,
             &microphone,
             &audio,
-            &pointer,
-            &options,
-            &record,
-            &time,
+            &camera,
+            &countdown,
             &pause,
             &resume,
             &discard,
-            &stop,
             &cancel,
-            &permission,
+            &second,
+            &home,
+            &options,
+            &close,
         ];
+        let idle: [&NSView; 9] = [
+            &record,
+            &source,
+            &first,
+            &microphone,
+            &audio,
+            &camera,
+            &countdown,
+            &home,
+            &options,
+        ];
+        let idle = idle.map(|view| view.retain()).into();
         let controls = stack(&controls, row, mtm);
+        controls
+            .heightAnchor()
+            .constraintEqualToConstant(RECORD_SIZE)
+            .setActive(true);
 
         let message = NSTextField::wrappingLabelWithString(ns_string!(""), mtm);
         message.setTextColor(Some(&NSColor::secondaryLabelColor()));
@@ -220,9 +359,10 @@ impl Panel {
             NSLayoutPriorityRequired,
             NSLayoutConstraintOrientation::Horizontal,
         );
-        let play = button("Play", None, sel!(playLast:));
-        let show_all = button("Recordings", None, sel!(showRecordings:));
-        let message_row = stack(&[&message, &play, &show_all], row, mtm);
+        let edit = button("Edit", None, sel!(editLast:));
+        let show_all = button("Library", None, sel!(showRecordings:));
+        let message_row = stack(&[&message, &edit, &show_all], row, mtm);
+        message_row.setEdgeInsets(inset(MARGIN));
 
         let content = stack(
             &[&controls, &message_row],
@@ -234,7 +374,7 @@ impl Panel {
             top: MARGIN,
             left: MARGIN,
             bottom: MARGIN,
-            right: MARGIN,
+            right: 2.0 * MARGIN,
         });
         content.setAutoresizingMask(
             NSAutoresizingMaskOptions::ViewWidthSizable
@@ -242,14 +382,15 @@ impl Panel {
         );
         content.setTranslatesAutoresizingMaskIntoConstraints(true);
 
-        let background =
-            NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), NSRect::ZERO);
-        background.setMaterial(NSVisualEffectMaterial::HUDWindow);
-        background.setState(NSVisualEffectState::Active);
+        let background = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
         background.setWantsLayer(true);
         if let Some(layer) = background.layer() {
+            let color = NSColor::colorWithSRGBRed_green_blue_alpha(0.1, 0.1, 0.11, 1.0);
+            layer.setBackgroundColor(Some(&color.CGColor()));
             layer.setCornerRadius(CORNER_RADIUS);
-            layer.setMasksToBounds(true);
+            let edge = NSColor::colorWithWhite_alpha(1.0, 0.1);
+            layer.setBorderColor(Some(&edge.CGColor()));
+            layer.setBorderWidth(1.0);
         }
         background.addSubview(&content);
 
@@ -261,6 +402,11 @@ impl Panel {
             false,
         );
         window.setTitle(ns_string!("Frame Recorder"));
+        // Dark over every background, like the controls of a video.
+        // SAFETY: a constant.
+        window.setAppearance(
+            NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref(),
+        );
         window.setOpaque(false);
         window.setBackgroundColor(Some(&NSColor::clearColor()));
         window.setHasShadow(true);
@@ -280,12 +426,14 @@ impl Panel {
         Self {
             window,
             content,
+            controls,
             source,
             microphone,
             audio,
-            pointer,
+            camera,
+            countdown,
+            idle,
             options,
-            record,
             time,
             pause,
             resume,
@@ -295,7 +443,7 @@ impl Panel {
             permission,
             message_row,
             message,
-            play,
+            edit,
             show_all,
         }
     }
@@ -313,10 +461,16 @@ impl Panel {
         self.window.orderOut(None);
     }
 
-    /// Opens `menu` right above the options button.
-    pub fn open_options(&self, menu: &NSMenu) {
-        let above = NSPoint::new(0.0, self.options.bounds().size.height + MARGIN);
-        menu.popUpMenuPositioningItem_atLocation_inView(None, above, Some(&self.options));
+    /// Opens `menu` right above `button`.
+    pub fn open_menu(&self, menu: &NSMenu, button: &NSButton) {
+        // A menu opens downwards, so it starts at its own height.
+        let y = button.bounds().size.height + MARGIN + menu.size().height;
+        let y = if button.isFlipped() {
+            button.bounds().size.height - y
+        } else {
+            y
+        };
+        menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(0.0, y), Some(button));
     }
 
     /// Moves the controls to the bottom center of the main screen.
@@ -344,19 +498,15 @@ impl Panel {
         let is_running = matches!(view.state, State::Recording | State::Paused);
         self.permission
             .setHidden(view.has_permission || view.state != State::Idle);
-        for control in [
-            &self.microphone,
-            &self.audio,
-            &self.pointer,
-            &self.options,
-            &self.record,
-        ] {
+        for control in &self.idle {
             control.setHidden(!is_idle);
         }
-        self.source.setHidden(!is_idle);
         for control in [&self.discard, &self.stop] {
             control.setHidden(!is_running);
         }
+        let starts_round = is_idle || is_running;
+        self.controls
+            .setEdgeInsets(inset(if starts_round { 0.0 } else { MARGIN }));
         self.pause.setHidden(view.state != State::Recording);
         self.resume.setHidden(view.state != State::Paused);
         self.cancel
@@ -394,11 +544,11 @@ impl Panel {
                 "speaker.slash.fill",
             ),
             (
-                &self.pointer,
-                view.show_pointer,
-                "Pointer",
-                "cursorarrow",
-                "cursorarrow.slash",
+                &self.camera,
+                view.camera,
+                "Camera",
+                "video.fill",
+                "video.slash.fill",
             ),
         ] {
             let (name, state, color) = if is_on {
@@ -410,23 +560,32 @@ impl Panel {
             button.setContentTintColor(Some(&color));
         }
 
+        let color = if view.countdown > 0 {
+            NSColor::controlAccentColor()
+        } else {
+            NSColor::secondaryLabelColor()
+        };
+        self.countdown
+            .setImage(Some(&countdown_image(view.countdown)));
+        self.countdown.setContentTintColor(Some(&color));
+
         self.message_row.setHidden(view.message.is_none());
         self.message
             .setStringValue(&NSString::from_str(view.message.unwrap_or_default()));
-        self.play.setHidden(!view.has_recording);
+        self.edit.setHidden(!view.has_recording);
         self.show_all.setHidden(!view.has_recording);
         self.fit();
     }
 
     /// Resizes the window around its controls. The bottom center stays in place.
-    fn fit(&self) {
+    pub fn fit(&self) {
         // Hidden and shown controls only count after a layout.
         self.content.layoutSubtreeIfNeeded();
         // The stack itself leaves out the margin next to its widest row.
         let rows = self.content.arrangedSubviews();
         let rows = rows.iter().filter(|row| !row.isHidden());
         let width = rows.map(|row| row.fittingSize().width).fold(0.0, f64::max);
-        let size = NSSize::new(width + 2.0 * MARGIN, self.content.fittingSize().height);
+        let size = NSSize::new(width + 3.0 * MARGIN, self.content.fittingSize().height);
         let old = self.window.frame();
         let x = old.origin.x + (old.size.width - size.width) / 2.0;
         let origin = NSPoint::new(x.round(), old.origin.y);

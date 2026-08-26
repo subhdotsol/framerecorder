@@ -3,7 +3,7 @@
 //! One JSON object per line. `t` is seconds in the video, positions are screen points with the
 //! origin at the top left of the main display:
 //!
-//! - `{"version":1}` comes first.
+//! - `{"version":1,"fixed":false}` comes first. `fixed` means that the video shows the pointer.
 //! - `{"t":0,"area":[x,y,width,height]}` is what the video shows. It repeats when a window moves.
 //! - `{"t":0.5,"x":10,"y":20}` is a move.
 //! - `{"t":0.5,"down":"left"}` and `{"t":0.6,"up":"left"}` are clicks, at the last position.
@@ -53,11 +53,12 @@ pub(crate) struct CursorLog {
 
 impl CursorLog {
     /// Creates the file right away. The log itself begins with the first video frame.
-    pub fn start(path: PathBuf, shared: Arc<Shared>) -> io::Result<Self> {
+    pub fn start(path: PathBuf, shared: Arc<Shared>, is_fixed: bool) -> io::Result<Self> {
         let file = File::create(&path)?;
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
-        let thread = thread::spawn(move || write_log(file, &shared, &stopped).map(|()| path));
+        let thread =
+            thread::spawn(move || write_log(file, &shared, &stopped, is_fixed).map(|()| path));
         Ok(Self {
             stop,
             thread: Some(thread),
@@ -80,9 +81,9 @@ impl Drop for CursorLog {
     }
 }
 
-fn write_log(file: File, shared: &Shared, stop: &AtomicBool) -> io::Result<()> {
+fn write_log(file: File, shared: &Shared, stop: &AtomicBool, is_fixed: bool) -> io::Result<()> {
     let mut file = BufWriter::new(file);
-    writeln!(file, r#"{{"version":1}}"#)?;
+    writeln!(file, r#"{{"version":1,"fixed":{is_fixed}}}"#)?;
     let shapes = Shapes::load();
     let mut presses = BUTTONS.map(|(_, down, _)| count(down));
     let mut releases = BUTTONS.map(|(_, _, up)| count(up));

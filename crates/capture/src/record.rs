@@ -13,10 +13,12 @@ use std::time::{Duration, Instant};
 use screencapturekit::error::{SCError, SCStreamErrorCode};
 use screencapturekit::prelude::{SCContentFilter, SCShareableContent, SCStream};
 
+use crate::camera::Camera;
 use crate::cursor::CursorLog;
 use crate::timeline::{Timeline, now};
 use crate::writer::{SoundSource, Sources, Writer};
 use crate::{Error, Frame, FrameExt, FrameStatus, Microphone, Plan, Rect, Settings, Source};
+use media::Codec;
 
 /// How often the supervisor looks after the recording.
 const TICK: Duration = Duration::from_millis(250);
@@ -35,14 +37,6 @@ const SILENT_MICROPHONE: i64 = 3_000_000_000;
 /// bytes are left.
 const MIN_FREE_SPACE: u64 = 200_000_000;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Codec {
-    /// Plays almost anywhere, but Apple's encoder needs more memory for it.
-    H264,
-    #[default]
-    Hevc,
-}
-
 #[derive(Clone, Debug)]
 pub struct RecordSettings {
     pub capture: Settings,
@@ -50,6 +44,8 @@ pub struct RecordSettings {
     pub system_audio: bool,
     /// With system audio as well, both are mixed into the video, and each also gets its own file.
     pub microphone: Option<Microphone>,
+    /// Writes the facecam to `NAME.camera.mov`.
+    pub camera: Option<Camera>,
     /// Whether the pointer is part of the picture. The cursor log is written either way, so that
     /// the editor can draw the pointer itself.
     pub show_cursor: bool,
@@ -70,6 +66,7 @@ impl Default for RecordSettings {
             codec: Codec::default(),
             system_audio: false,
             microphone: None,
+            camera: None,
             show_cursor: false,
             hide_app: false,
         }
@@ -183,6 +180,8 @@ pub struct Finished {
     /// The sound of each source on its own, if there is more than one: `NAME.system.m4a` and
     /// `NAME.mic.m4a`.
     pub sound: Vec<PathBuf>,
+    /// The facecam, if there is one and it sent a picture.
+    pub camera: Option<PathBuf>,
     /// The microphone was disconnected during the recording. The sound before that is there.
     pub microphone_lost: bool,
     /// Why the recording ended before `stop`, if it did. The video is complete up to that point.
@@ -240,8 +239,12 @@ impl Recording {
             stream_error: Mutex::default(),
             stop: AtomicBool::new(false),
         });
+        let camera = settings.camera;
+        if let Some(camera) = &camera {
+            camera.record(path, shared.timeline.clone());
+        }
         let cursor_path = path.with_extension("cursor.jsonl");
-        let started = CursorLog::start(cursor_path.clone(), shared.clone())
+        let started = CursorLog::start(cursor_path.clone(), shared.clone(), settings.show_cursor)
             .map_err(Error::File)
             .and_then(|cursor| {
                 let mut supervisor = Supervisor {
@@ -255,6 +258,7 @@ impl Recording {
                     },
                     path: path.to_owned(),
                     cursor,
+                    camera: camera.clone(),
                     asked: None,
                     space_checked: Instant::now(),
                     restarts: 0,
@@ -270,6 +274,9 @@ impl Recording {
             }),
             Err(error) => {
                 // Nothing was recorded, so leave nothing behind.
+                if let Some(camera) = camera {
+                    camera.discard();
+                }
                 shared.writer.lock().unwrap().remove(path);
                 let _ = std::fs::remove_file(cursor_path);
                 Err(error)
@@ -339,6 +346,7 @@ struct Supervisor {
     window: Option<u32>,
     path: PathBuf,
     cursor: CursorLog,
+    camera: Option<Camera>,
     /// When we asked for a frame that has not come yet.
     asked: Option<i64>,
     space_checked: Instant,
@@ -517,6 +525,7 @@ impl Supervisor {
         if let Some(stream) = self.stream.take() {
             let _ = stream.stop_capture();
         }
+        let camera = self.camera.and_then(|camera| camera.finish(end));
         let cursor = self.cursor.stop();
         let mut writer = self.shared.writer.lock().unwrap();
         let sound = writer.finish(end).map_err(Error::Recording)?;
@@ -525,6 +534,7 @@ impl Supervisor {
             length: Duration::from_nanos(end.max(0) as u64),
             cursor,
             sound,
+            camera,
             microphone_lost: self.shared.microphone_lost.load(Ordering::Acquire),
             ended_early,
             restarts: self.restarts,

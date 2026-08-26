@@ -41,7 +41,7 @@ impl Area {
 
 /// What a drag changes.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Grab {
+pub enum Grab {
     /// Draws a new area from here.
     New(NSPoint),
     /// Moves the area. This is the pointer's distance from its origin.
@@ -56,7 +56,7 @@ enum Grab {
 }
 
 /// What a press at `point` takes hold of.
-fn grab_at(area: Option<NSRect>, point: NSPoint) -> Grab {
+pub fn grab_at(area: Option<NSRect>, point: NSPoint) -> Grab {
     let Some(area) = area else {
         return Grab::New(point);
     };
@@ -81,7 +81,7 @@ fn grab_at(area: Option<NSRect>, point: NSPoint) -> Grab {
 }
 
 /// `area` after a drag to `point`. It stays on the screen, which is `size` large.
-fn drag(grab: Grab, area: Option<NSRect>, point: NSPoint, size: NSSize) -> NSRect {
+pub fn drag(grab: Grab, area: Option<NSRect>, point: NSPoint, size: NSSize) -> NSRect {
     let x = point.x.clamp(0.0, size.width);
     let y = point.y.clamp(0.0, size.height);
     let between = |a: NSPoint, b: NSPoint| {
@@ -118,6 +118,34 @@ fn drag(grab: Grab, area: Option<NSRect>, point: NSPoint, size: NSSize) -> NSRec
                 max.y = y.max(min.y + MIN_SIDE);
             }
             between(min, max)
+        }
+    }
+}
+
+/// Darkens `all` except for `area`, which gets an edge and handles.
+pub fn draw_frame(all: NSRect, area: Option<NSRect>, dim: f64) {
+    NSColor::colorWithWhite_alpha(0.0, dim).setFill();
+    // Not `NSRectFill`, which would replace what is below in a view without its own window.
+    NSRectFillUsingOperation(all, NSCompositingOperation::Copy);
+    let Some(area) = area else {
+        return;
+    };
+    NSRectFillUsingOperation(area, NSCompositingOperation::Clear);
+    let color = NSColor::controlAccentColor();
+    color.setFill();
+    // Around the area, not over its edge.
+    let origin = NSPoint::new(area.origin.x - LINE, area.origin.y - LINE);
+    let size = NSSize::new(area.size.width + 2.0 * LINE, area.size.height + 2.0 * LINE);
+    NSFrameRectWithWidth(NSRect::new(origin, size), LINE);
+    let (min, max) = (area.min(), area.max());
+    for x in [min.x, area.mid().x, max.x] {
+        for y in [min.y, area.mid().y, max.y] {
+            if (x, y) != (area.mid().x, area.mid().y) {
+                let half = HANDLE / 2.0;
+                let origin = NSPoint::new(x - half, y - half);
+                let handle = NSRect::new(origin, NSSize::new(HANDLE, HANDLE));
+                NSBezierPath::bezierPathWithOvalInRect(handle).fill();
+            }
         }
     }
 }
@@ -191,7 +219,7 @@ define_class!(
 
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _: NSRect) {
-            self.draw_overlay();
+            draw_frame(self.bounds(), self.ivars().area.get(), DIM);
         }
 
         #[unsafe(method(mouseDown:))]
@@ -383,33 +411,6 @@ impl Overlay {
             }
         };
         controls.bar.setFrame(NSRect::new(origin, size));
-    }
-
-    fn draw_overlay(&self) {
-        NSColor::colorWithWhite_alpha(0.0, DIM).setFill();
-        NSRectFill(self.bounds());
-        let Some(area) = self.ivars().area.get() else {
-            return;
-        };
-        NSColor::clearColor().setFill();
-        NSRectFill(area);
-        let color = NSColor::controlAccentColor();
-        color.setFill();
-        // Around the area, not over its edge.
-        let origin = NSPoint::new(area.origin.x - LINE, area.origin.y - LINE);
-        let size = NSSize::new(area.size.width + 2.0 * LINE, area.size.height + 2.0 * LINE);
-        NSFrameRectWithWidth(NSRect::new(origin, size), LINE);
-        let (min, max) = (area.min(), area.max());
-        for x in [min.x, area.mid().x, max.x] {
-            for y in [min.y, area.mid().y, max.y] {
-                if (x, y) != (area.mid().x, area.mid().y) {
-                    let half = HANDLE / 2.0;
-                    let origin = NSPoint::new(x - half, y - half);
-                    let handle = NSRect::new(origin, NSSize::new(HANDLE, HANDLE));
-                    NSBezierPath::bezierPathWithOvalInRect(handle).fill();
-                }
-            }
-        }
     }
 
     fn finish(&self, area: Option<Area>) {

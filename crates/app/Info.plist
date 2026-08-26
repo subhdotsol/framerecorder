@@ -20,6 +20,15 @@
 	<string>15.0</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Frame Recorder records your microphone only while you are recording with it turned on.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Frame Recorder shows and records your camera only while you have it turned on.</string>
+	<!-- Gestures that add balloons to the picture need neural networks and 100 MB. -->
+	<key>NSCameraReactionEffectsEnabled</key>
+	<false/>
+	<key>NSCameraReactionEffectGesturesEnabledDefault</key>
+	<false/>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Frame Recorder turns speech in your recordings into captions. This happens on your Mac.</string>
 	<key>LSUIElement</key>
 	<true/>
 </dict>
