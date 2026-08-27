@@ -49,6 +49,8 @@ pub struct RecordSettings {
     /// Whether the pointer is part of the picture. The cursor log is written either way, so that
     /// the editor can draw the pointer itself.
     pub show_cursor: bool,
+    /// Leaves out this app's own windows when recording a display.
+    pub hide_app: bool,
 }
 
 impl Default for RecordSettings {
@@ -64,6 +66,7 @@ impl Default for RecordSettings {
             codec: Codec::default(),
             system_audio: false,
             show_cursor: false,
+            hide_app: false,
         }
     }
 }
@@ -192,6 +195,7 @@ impl Recording {
             settings.capture,
             settings.system_audio,
             settings.show_cursor,
+            settings.hide_app,
         )?;
         let timeline = Arc::new(Timeline::default());
         let writer = Writer::create(
@@ -218,7 +222,7 @@ impl Recording {
             .and_then(|cursor| {
                 let mut supervisor = Supervisor {
                     shared: shared.clone(),
-                    refresh: source.refresh_filters()?,
+                    other_filter: source.other_filter(settings.hide_app)?,
                     plan,
                     stream: None,
                     window: match source {
@@ -227,7 +231,6 @@ impl Recording {
                     },
                     path: path.to_owned(),
                     cursor,
-                    refreshes: 0,
                     asked: None,
                     space_checked: Instant::now(),
                     restarts: 0,
@@ -300,8 +303,8 @@ struct Supervisor {
     shared: Arc<Shared>,
     plan: Plan,
     stream: Option<SCStream>,
-    refresh: Option<[SCContentFilter; 2]>,
-    refreshes: usize,
+    /// Set for a moment to make macOS send a frame. Shows the same picture as the plan's.
+    other_filter: Option<SCContentFilter>,
     /// The window being recorded, if it is not a display.
     window: Option<u32>,
     path: PathBuf,
@@ -372,10 +375,10 @@ impl Supervisor {
             self.asked = None;
         } else if let Some(asked) = self.asked {
             return Ok(now() - asked > STUCK);
-        } else if let (Some(stream), Some(filters)) = (&self.stream, &self.refresh) {
-            self.refreshes += 1;
+        } else if let (Some(stream), Some(other)) = (&self.stream, &self.other_filter) {
             // If this fails, no frame comes, and the capture is restarted.
-            let _ = stream.update_content_filter(&filters[self.refreshes % 2]);
+            let _ = stream.update_content_filter(other);
+            let _ = stream.update_content_filter(&self.plan.filter);
             self.asked = Some(now());
         }
         Ok(false)

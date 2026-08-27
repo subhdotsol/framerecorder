@@ -102,6 +102,7 @@ pub struct Window {
     source: SCWindow,
     pub id: u32,
     pub app: String,
+    pub process_id: u32,
     pub title: String,
 }
 
@@ -117,9 +118,11 @@ pub fn windows() -> Result<Vec<Window>, Error> {
         // Other layers hold menus, the Dock and overlays.
         .filter(|source| source.window_layer() == 0)
         .filter_map(|source| {
+            let app = source.owning_application()?;
             Some(Window {
                 id: source.window_id(),
-                app: source.owning_application()?.application_name(),
+                app: app.application_name(),
+                process_id: app.process_id() as u32,
                 title: source.title().unwrap_or_default(),
                 source,
             })
@@ -135,32 +138,49 @@ pub enum Source<'a> {
 }
 
 impl Source<'_> {
-    fn filter(self) -> Result<SCContentFilter, Error> {
+    /// The filter to record with. `hide_app` leaves out this app's own windows on a display.
+    fn filter(self, hide_app: bool) -> Result<SCContentFilter, Error> {
         // Connects to the window server. Without it, a window filter crashes the process.
         CGMainDisplayID();
         let filter = SCContentFilter::create();
-        Ok(match self {
+        let filter = match self {
+            Self::Display(display) if hide_app => {
+                let apps = SCShareableContent::get()?.applications();
+                let own: Vec<_> = apps.iter().filter(|app| is_own(app)).collect();
+                filter
+                    .with_display(&display.source)
+                    .with_excluding_applications(&own, &[])
+            }
             Self::Display(display) => filter
                 .with_display(&display.source)
                 .with_excluding_windows(&[]),
             Self::Window(window) => filter.with_window(&window.source),
-        }
-        .build()?)
+        };
+        Ok(filter.build()?)
     }
 
-    /// Two filters that show the same picture. Switching between them makes macOS send a frame
-    /// even if the screen is still, which setting the same filter again does not.
-    /// Not known for windows.
-    fn refresh_filters(self) -> Result<Option<[SCContentFilter; 2]>, Error> {
+    /// A filter that shows the same picture as `filter` but is not equal to it. Setting this one
+    /// and then the real one makes macOS send a frame even if the screen is still. Setting the
+    /// same filter again does nothing. Not known for windows.
+    fn other_filter(self, hide_app: bool) -> Result<Option<SCContentFilter>, Error> {
         let Self::Display(display) = self else {
             return Ok(None);
         };
-        let other = SCContentFilter::create()
-            .with_display(&display.source)
-            .with_excluding_applications(&[], &[])
-            .build()?;
-        Ok(Some([self.filter()?, other]))
+        let filter = SCContentFilter::create().with_display(&display.source);
+        let filter = if hide_app {
+            let windows = SCShareableContent::get()?.windows();
+            let is_own = |w: &&SCWindow| w.owning_application().is_some_and(|app| is_own(&app));
+            let own: Vec<_> = windows.iter().filter(is_own).collect();
+            filter.with_excluding_windows(&own)
+        } else {
+            filter.with_excluding_applications(&[], &[])
+        };
+        Ok(Some(filter.build()?))
     }
+}
+
+fn is_own(app: &SCRunningApplication) -> bool {
+    app.process_id() == std::process::id() as i32
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -198,8 +218,9 @@ impl Plan {
         settings: Settings,
         system_audio: bool,
         show_cursor: bool,
+        hide_app: bool,
     ) -> Result<Self, Error> {
-        let filter = source.filter()?;
+        let filter = source.filter(hide_app)?;
         let (width, height) = settings.size.unwrap_or_else(|| match source {
             Source::Display(display) => (display.width, display.height),
             Source::Window(_) => {
@@ -275,7 +296,7 @@ impl Capture {
         on_frame: impl Fn(Frame) + Send + Sync + 'static,
         on_error: impl Fn(Error) + Send + Sync + 'static,
     ) -> Result<Self, Error> {
-        let plan = Plan::new(source, settings, false, true)?;
+        let plan = Plan::new(source, settings, false, true, false)?;
         let stream = plan.open(on_frame, |_| {}, move |error| on_error(error.into()))?;
         stream.start_capture()?;
         Ok(Self { stream })

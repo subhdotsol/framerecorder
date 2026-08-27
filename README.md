@@ -66,7 +66,7 @@ Performance is a primary development requirement. Memory usage, CPU utilization,
 
 Requirements:
 
-- macOS
+- macOS 15 or later
 - Rust toolchain
 - Xcode Command Line Tools
 
@@ -89,7 +89,14 @@ Run the application:
 cargo run --release
 ```
 
-Build and packaging instructions will be expanded as the project matures.
+Started this way, macOS asks for the screen recording permission on behalf of your terminal. To build an app that has its own permission:
+
+```bash
+scripts/bundle.sh
+open "target/Frame Recorder.app"
+```
+
+Recordings are saved to `Movies/Frame Recorder`.
 
 ## License
 
