@@ -2,11 +2,11 @@
 
 A lightweight, native macOS screen recorder built with Rust.
 
-Frame recorder is an open source desktop application designed to make screen recording simple, fast, and resource-efficient. Built with Rust, AppKit and GPUI, it aims to provide a native recording experience without the overhead of browser based desktop frameworks.
+Frame recorder is an open source desktop application designed to make screen recording simple, fast, and resource-efficient. Built with Rust, AppKit and Metal, it aims to provide a native recording experience without the overhead of browser based desktop frameworks.
 
 ## Overview
 
-Most modern screen recording applications rely on web technologies and heavyweight desktop runtimes. iFrame Record takes a different approach by using native macOS frameworks and a Rust-based application architecture.
+Most modern screen recording applications rely on web technologies and heavyweight desktop runtimes. Frame Recorder takes a different approach by using native macOS frameworks and a Rust-based application architecture.
 
 The goal is to deliver a responsive screen recording experience with minimal memory consumption, efficient media processing, and no unnecessary background services.
 
@@ -16,11 +16,15 @@ The application is being developed with the following capabilities in mind:
 
 - **Screen Recording:** Capture an entire display, a single window or a selected area.
 - **Audio Recording:** Support for microphone and system audio.
+- **Facecam:** Record the camera next to the screen, and move, resize or hide it afterwards.
 - **Hardware Encoding:** Leverage Apple's native media frameworks for efficient video encoding.
 - **Recording Management:** Save and manage recordings locally.
-- **Video Editing:** Trim, crop, and refine recordings.
-- **Timeline Editing:** Work with video segments and editing regions.
-- **Visual Effects:** Support for zoom effects, cursor customization, backgrounds, and annotations.
+- **Video Editing:** Trim, split, crop and undo. The recording itself is never changed.
+- **Timeline Editing:** A film strip of the recording, with its parts and zooms.
+- **Visual Effects:** Automatic zooms to clicks, backgrounds, a smooth pointer in any size, and annotations.
+- **Captions:** Made from speech on your Mac, without uploading anything or downloading a model. Ten styles, with the spoken word highlighted, and SRT files.
+- **Export:** MP4 with H.264 or HEVC up to 4K, or GIF, at the frame rate you choose.
+- **Shortcut:** Start and stop with ⌥⌘R in every app, if you turn it on in the settings.
 - **Local-First:** Recordings and project data remain on your device.
 - **No Account Required:** No registration or cloud account needed.
 
@@ -29,13 +33,12 @@ The application is being developed with the following capabilities in mind:
 | Technology | Purpose |
 |---|---|
 | Rust | Application logic and media infrastructure |
-| AppKit | Recorder: menu bar, controls and source picker |
-| GPUI | Editor: timeline, preview and effects |
-| GPUI Kit | Editor UI components |
+| AppKit | Controls, library and editor |
 | ScreenCaptureKit | Native macOS screen and audio capture |
-| VideoToolbox | Hardware-accelerated video encoding |
-| Metal | GPU-accelerated rendering |
-| SQLite / JSON | Local project and application data |
+| AVFoundation | Camera, playback and hardware video encoding |
+| Metal | Effects in the preview and the export |
+| Speech | Captions, recognized on the Mac |
+| JSON | Looks and details of recordings |
 
 ## Design Principles
 
@@ -104,7 +107,7 @@ scripts/dmg.sh
 
 The app is not signed with an Apple developer certificate yet. On another Mac, macOS blocks it the first time: open it once, then allow it under System Settings > Privacy & Security. The DMG is for Macs with the same kind of processor as the one that built it.
 
-Recordings are saved to `Movies/Frame Recorder`, or to a folder you choose. Next to each video there can be separate sound files, a log of the pointer and a small file with details. Rename or delete recordings in the app to keep them together.
+Recordings are saved to `Movies/Frame Recorder`, or to a folder you choose. Next to each video there can be separate sound files, the facecam, a log of the pointer, the look that was set in the editor and a small file with details. Put your own wallpapers in the folder that the settings show, and they appear in the editor. The recording itself is never changed. Rename or delete recordings in the app to keep them together.
 
 ## License
 
