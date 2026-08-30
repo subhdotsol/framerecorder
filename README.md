@@ -96,7 +96,7 @@ scripts/bundle.sh
 open "target/Frame Recorder.app"
 ```
 
-Recordings are saved to `Movies/Frame Recorder`.
+Recordings are saved to `Movies/Frame Recorder`, or to a folder you choose. Next to each video there can be separate sound files, a log of the pointer and a small file with details. Rename or delete recordings in the app to keep them together.
 
 ## License
 

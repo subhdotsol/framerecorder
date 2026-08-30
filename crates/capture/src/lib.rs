@@ -1,17 +1,24 @@
 //! Screen capture through ScreenCaptureKit: displays, windows, recording and the cursor log.
 
 mod cursor;
+mod microphone;
 mod record;
 mod shape;
+mod sound;
 mod timeline;
 mod writer;
 
 use std::fmt;
+use std::path::Path;
+use std::time::Duration;
 
 use apple_cf::cg::Display as SystemDisplay;
 use screencapturekit::error::SCError;
 use screencapturekit::prelude::*;
 
+pub use microphone::{
+    Microphone, MicrophonePermission, microphone_permission, microphones, request_microphone,
+};
 pub use record::{Codec, Finished, RecordSettings, Recording};
 pub use screencapturekit::cm::SCFrameStatus as FrameStatus;
 pub use screencapturekit::prelude::{
@@ -209,6 +216,7 @@ struct Plan {
     /// Output size in pixels.
     size: (u32, u32),
     system_audio: bool,
+    microphone: Option<Microphone>,
 }
 
 impl Plan {
@@ -217,6 +225,7 @@ impl Plan {
         source: Source,
         settings: Settings,
         system_audio: bool,
+        microphone: Option<Microphone>,
         show_cursor: bool,
         hide_app: bool,
     ) -> Result<Self, Error> {
@@ -247,12 +256,26 @@ impl Plan {
                 .with_channel_count(2)
                 .with_excludes_current_process_audio(true);
         }
+        if let Some(microphone) = &microphone {
+            config = config.with_captures_microphone(true)?;
+            if let Microphone::Device(id) = microphone {
+                config = config.with_microphone_capture_device_id(id)?;
+            }
+        }
         Ok(Self {
             filter,
             config,
             size,
             system_audio,
+            microphone,
         })
+    }
+
+    /// Leaves out the microphone the next time a stream is opened.
+    fn drop_microphone(&mut self) {
+        self.microphone = None;
+        // Fails only before macOS 15.
+        let _ = self.config.set_captures_microphone(false);
     }
 
     /// Creates a stream without starting it.
@@ -260,6 +283,7 @@ impl Plan {
         &self,
         on_frame: impl Fn(Frame) + Send + Sync + 'static,
         on_audio: impl Fn(Frame) + Send + Sync + 'static,
+        on_microphone: impl Fn(Frame) + Send + Sync + 'static,
         on_error: impl Fn(SCError) + Send + Sync + 'static,
     ) -> Result<SCStream, SCError> {
         let on_error = ErrorHandler::new(on_error);
@@ -274,8 +298,19 @@ impl Plan {
                 SCStreamOutputType::Audio,
             )?;
         }
+        if self.microphone.is_some() {
+            stream.add_output_handler(
+                move |audio: Frame, _: SCStreamOutputType| on_microphone(audio),
+                SCStreamOutputType::Microphone,
+            )?;
+        }
         Ok(stream)
     }
+}
+
+/// How long a finished video is, or `None` if it cannot be played.
+pub fn video_length(path: &Path) -> Option<Duration> {
+    writer::video_length(path)
 }
 
 /// A running capture that hands over each frame. Nothing is saved.
@@ -296,8 +331,13 @@ impl Capture {
         on_frame: impl Fn(Frame) + Send + Sync + 'static,
         on_error: impl Fn(Error) + Send + Sync + 'static,
     ) -> Result<Self, Error> {
-        let plan = Plan::new(source, settings, false, true, false)?;
-        let stream = plan.open(on_frame, |_| {}, move |error| on_error(error.into()))?;
+        let plan = Plan::new(source, settings, false, None, true, false)?;
+        let stream = plan.open(
+            on_frame,
+            |_| {},
+            |_| {},
+            move |error| on_error(error.into()),
+        )?;
         stream.start_capture()?;
         Ok(Self { stream })
     }

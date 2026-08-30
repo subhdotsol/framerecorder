@@ -4,12 +4,12 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use capture::{Error, RecordSettings, Recording, Source};
 
 use crate::awake::Awake;
-use crate::files;
+use crate::library::{self, Recovered, Running};
 
 /// What to record, by the ID macOS gives it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,11 +18,26 @@ pub enum Target {
     Window(u32),
 }
 
+/// Everything needed to start a recording.
+pub struct Request {
+    pub target: Target,
+    /// The name of the target, for the user.
+    pub name: String,
+    pub settings: RecordSettings,
+    /// Seconds to wait first.
+    pub countdown: u64,
+}
+
 pub enum Command {
-    Start(Target, RecordSettings),
+    Start(Request),
     Pause,
     Resume,
+    /// Saves the recording, or cancels the countdown.
     Stop,
+    /// Moves the recording to the Trash.
+    Discard,
+    /// Saves recordings that were interrupted by a crash.
+    Recover,
     /// Saves a recording in progress, then answers with `Event::Finished`.
     Quit,
 }
@@ -31,6 +46,8 @@ pub enum Command {
 pub enum State {
     #[default]
     Idle,
+    /// Seconds until the recording starts.
+    Countdown(u64),
     Starting,
     Recording,
     Paused,
@@ -44,6 +61,10 @@ pub enum Event {
     Elapsed(u64),
     /// The file is complete. The text says why, if the recording ended by itself.
     Saved(PathBuf, Option<String>),
+    /// The recording was moved to the Trash.
+    Discarded,
+    /// Something went wrong, but the recording continues.
+    Warning(String),
     Failed(String),
     /// The answer to `Command::Quit`.
     Finished,
@@ -57,34 +78,51 @@ pub fn spawn(send: impl Fn(Event) + Send + 'static) -> Sender<Command> {
 
 struct Controller<F> {
     send: F,
-    recording: Option<(Recording, Awake)>,
+    countdown: Option<(Instant, Request)>,
+    recording: Option<Active>,
+}
+
+struct Active {
+    recording: Recording,
+    video: PathBuf,
+    running: Running,
     seconds: u64,
+    has_microphone: bool,
+    _awake: Awake,
 }
 
 impl<F: Fn(Event)> Controller<F> {
     fn new(send: F) -> Self {
         Self {
             send,
+            countdown: None,
             recording: None,
-            seconds: 0,
         }
     }
 
     fn run(mut self, commands: &Receiver<Command>) {
         loop {
             // Sleeps until a command comes when idle, and until the next full second otherwise.
-            let command = match &self.recording {
+            let wait = if let Some((start, _)) = &self.countdown {
+                let left = start.saturating_duration_since(Instant::now());
+                Some(left.subsec_nanos()).map(|part| Duration::from_nanos(part.into()))
+            } else {
+                self.recording.as_ref().map(|active| {
+                    let part = active.recording.elapsed().subsec_millis();
+                    Duration::from_millis(1005 - u64::from(part))
+                })
+            };
+            let command = match wait {
                 None => commands.recv().map_err(|_| RecvTimeoutError::Disconnected),
-                Some((recording, _)) => {
-                    let part = recording.elapsed().subsec_millis();
-                    commands.recv_timeout(Duration::from_millis(1005 - u64::from(part)))
-                }
+                Some(wait) => commands.recv_timeout(wait),
             };
             match command {
-                Ok(Command::Start(target, settings)) => self.start(target, settings),
+                Ok(Command::Start(request)) => self.request(request),
                 Ok(Command::Pause) => self.set_paused(true),
                 Ok(Command::Resume) => self.set_paused(false),
                 Ok(Command::Stop) => self.stop(),
+                Ok(Command::Discard) => self.discard(),
+                Ok(Command::Recover) => self.recover(),
                 Ok(Command::Quit) => {
                     self.stop();
                     (self.send)(Event::Finished);
@@ -95,17 +133,27 @@ impl<F: Fn(Event)> Controller<F> {
         }
     }
 
-    fn start(&mut self, target: Target, settings: RecordSettings) {
-        if self.recording.is_some() {
+    fn request(&mut self, request: Request) {
+        if self.recording.is_some() || self.countdown.is_some() {
             return;
         }
+        if request.countdown == 0 {
+            return self.start(request);
+        }
+        (self.send)(Event::State(State::Countdown(request.countdown)));
+        let start = Instant::now() + Duration::from_secs(request.countdown);
+        self.countdown = Some((start, request));
+    }
+
+    fn start(&mut self, request: Request) {
         (self.send)(Event::State(State::Starting));
-        match open(target, settings) {
-            Ok(recording) => {
-                self.recording = Some((recording, Awake::new()));
-                self.seconds = 0;
+        match open(request) {
+            Ok(active) => {
+                self.recording = Some(active);
                 (self.send)(Event::Elapsed(0));
                 (self.send)(Event::State(State::Recording));
+                // A microphone that is not connected is known right away.
+                self.check_microphone();
             }
             Err(message) => {
                 (self.send)(Event::State(State::Idle));
@@ -115,69 +163,155 @@ impl<F: Fn(Event)> Controller<F> {
     }
 
     fn set_paused(&self, paused: bool) {
-        let Some((recording, _)) = &self.recording else {
+        let Some(active) = &self.recording else {
             return;
         };
         let state = if paused {
-            recording.pause();
+            active.recording.pause();
             State::Paused
         } else {
-            recording.resume();
+            active.recording.resume();
             State::Recording
         };
         (self.send)(Event::State(state));
     }
 
+    /// Runs once a second.
     fn check(&mut self) {
-        let Some((recording, _)) = &self.recording else {
+        if let Some((start, _)) = &self.countdown {
+            let left = start.saturating_duration_since(Instant::now());
+            if !left.is_zero() {
+                let seconds = left.as_secs_f64().ceil() as u64;
+                (self.send)(Event::State(State::Countdown(seconds)));
+            } else if let Some((_, request)) = self.countdown.take() {
+                self.start(request);
+            }
+            return;
+        }
+        let Some(active) = &mut self.recording else {
             return;
         };
-        if recording.has_ended() {
+        if active.recording.has_ended() {
             return self.stop();
         }
-        let seconds = recording.elapsed().as_secs();
-        if seconds != self.seconds {
-            self.seconds = seconds;
+        let seconds = active.recording.elapsed().as_secs();
+        if seconds != active.seconds {
+            active.seconds = seconds;
             (self.send)(Event::Elapsed(seconds));
+        }
+        self.check_microphone();
+    }
+
+    fn check_microphone(&mut self) {
+        if let Some(active) = &mut self.recording
+            && active.has_microphone
+            && active.recording.has_lost_microphone()
+        {
+            active.has_microphone = false;
+            let message = "The microphone is not connected. The recording continues without it.";
+            (self.send)(Event::Warning(message.into()));
         }
     }
 
     fn stop(&mut self) {
-        let Some((recording, awake)) = self.recording.take() else {
-            return;
+        if self.countdown.take().is_some() {
+            (self.send)(Event::State(State::Idle));
+        }
+        if let Some(active) = self.recording.take() {
+            (self.send)(Event::State(State::Saving));
+            let result = active.save();
+            (self.send)(Event::State(State::Idle));
+            (self.send)(result);
+        }
+    }
+
+    fn discard(&mut self) {
+        let Some(active) = self.recording.take() else {
+            return self.stop();
         };
         (self.send)(Event::State(State::Saving));
-        let result = recording.stop();
-        drop(awake);
+        // Finished first, so that it can be played if the user takes it out of the Trash.
+        let video = active.video.clone();
+        let result = match active.save() {
+            Event::Saved(..) => match library::trash(&video) {
+                Ok(()) => Event::Discarded,
+                Err(error) => Event::Failed(sentence(&format!(
+                    "could not move the recording to the Trash: {error}"
+                ))),
+            },
+            // There is nothing left to move.
+            _ => Event::Discarded,
+        };
         (self.send)(Event::State(State::Idle));
-        (self.send)(match result {
+        (self.send)(result);
+    }
+
+    fn recover(&self) {
+        for recovered in library::recover_all() {
+            (self.send)(match recovered {
+                Recovered::Saved(video) => {
+                    let reason = "The app was closed during this recording.";
+                    Event::Saved(video, Some(reason.into()))
+                }
+                Recovered::Lost => {
+                    let message = "The app was closed right after a recording started. Nothing of \
+                                   it could be saved.";
+                    Event::Failed(message.into())
+                }
+            });
+        }
+    }
+}
+
+impl Active {
+    fn save(self) -> Event {
+        match self.recording.stop() {
             Ok(finished) => {
                 let reason = finished.ended_early.as_ref().map(explain);
+                // Without its details, the recording is still in the list.
+                let _ = self.running.finish(finished.length);
                 Event::Saved(finished.video, reason)
             }
-            Err(error) => Event::Failed(explain(&error)),
-        });
+            Err(error) => {
+                drop(self.running);
+                match library::recover(&self.video) {
+                    Recovered::Saved(video) => Event::Saved(video, Some(explain(&error))),
+                    Recovered::Lost => Event::Failed(explain(&error)),
+                }
+            }
+        }
     }
 }
 
 /// Finds the target again, because it may be gone since the user chose it.
-fn open(target: Target, settings: RecordSettings) -> Result<Recording, String> {
-    let path = files::new_recording().map_err(|e| format!("Could not use the folder: {e}."))?;
-    let recording = match target {
+fn open(request: Request) -> Result<Active, String> {
+    let settings = request.settings;
+    let has_microphone = settings.microphone.is_some();
+    let video = library::new_path().map_err(|e| sentence(&e.to_string()))?;
+    let recording = match request.target {
         Target::Display(id) => {
             let displays = capture::displays().map_err(|e| explain(&e))?;
             let display = displays.iter().find(|d| d.id == id);
             let display = display.ok_or("That display is no longer connected.")?;
-            Recording::start(Source::Display(display), settings, &path)
+            Recording::start(Source::Display(display), settings, &video)
         }
         Target::Window(id) => {
             let windows = capture::windows().map_err(|e| explain(&e))?;
             let window = windows.iter().find(|w| w.id == id);
             let window = window.ok_or("That window is no longer open.")?;
-            Recording::start(Source::Window(window), settings, &path)
+            Recording::start(Source::Window(window), settings, &video)
         }
     };
-    recording.map_err(|e| explain(&e))
+    let recording = recording.map_err(|e| explain(&e))?;
+    let running = Running::start(&video, &request.name).map_err(|e| sentence(&e.to_string()))?;
+    Ok(Active {
+        recording,
+        video,
+        running,
+        seconds: 0,
+        has_microphone,
+        _awake: Awake::new(),
+    })
 }
 
 /// An error as a sentence for the user.
@@ -187,6 +321,11 @@ fn explain(error: &Error) -> String {
         Error::Recording(reason) => reason.clone(),
         Error::File(error) => error.to_string(),
     };
+    sentence(&text)
+}
+
+/// `text` with a capital letter and one full stop.
+pub fn sentence(text: &str) -> String {
     let mut letters = text.trim_end_matches('.').chars();
     let first = letters.next().map(|c| c.to_uppercase().to_string());
     format!("{}{}.", first.unwrap_or_default(), letters.as_str())

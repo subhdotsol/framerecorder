@@ -31,6 +31,9 @@ const TICK: Duration = Duration::from_millis(8);
 /// Reading the shape costs far more than the position, so it is checked every 12th tick.
 const SHAPE_TICKS: u32 = 12;
 
+/// About once a second.
+const FLUSH_TICKS: u32 = 120;
+
 const SESSION_STATE: i32 = 0;
 /// Name, "down" event and "up" event.
 const BUTTONS: [(&str, u32, u32); 3] = [("left", 1, 2), ("right", 3, 4), ("other", 25, 26)];
@@ -142,6 +145,10 @@ fn write_log(file: File, shared: &Shared, stop: &AtomicBool) -> io::Result<()> {
                 writeln!(file, r#"{{"t":{t:.4},"shape":"{new_shape}"}}"#)?;
                 shape = Some(new_shape);
             }
+        }
+        // Not much is lost if the app is killed.
+        if tick % FLUSH_TICKS == 0 {
+            file.flush()?;
         }
         thread::sleep(TICK);
     }

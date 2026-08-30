@@ -5,8 +5,9 @@
 mod app;
 mod awake;
 mod controller;
-mod files;
+mod library;
 mod panel;
+mod recordings;
 
 use objc2::MainThreadMarker;
 use objc2::runtime::ProtocolObject;

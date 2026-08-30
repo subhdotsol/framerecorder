@@ -4,14 +4,14 @@
 //! cargo run --release -p capture --example record -- FILE [OPTION=VALUE]...
 //!
 //! Options: seconds=10 display=ID window=ID fps=90 queue=8 size=1920x1080 codec=h264|hevc
-//! audio=yes cursor=yes memory=no pause=SECOND-SECOND
+//! audio=yes mic=default|ID cursor=yes memory=no pause=SECOND-SECOND
 
 use std::error::Error;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use capture::{Codec, RecordSettings, Recording, Source};
+use capture::{Codec, Microphone, RecordSettings, Recording, Source};
 use objc2_app_kit::NSApplication;
 
 /// Prints memory as counted by Apple's `footprint`, for this process and for the macOS processes
@@ -63,6 +63,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         for d in displays {
             println!("display={}  {}x{}", d.id, d.width, d.height);
         }
+        for (id, name) in capture::microphones() {
+            println!("mic={id}  {name}");
+        }
         for w in windows {
             println!("window={}  {}: {}", w.id, w.app, w.title);
         }
@@ -96,6 +99,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             "codec" if value == "h264" => settings.codec = Codec::H264,
             "codec" if value == "hevc" => settings.codec = Codec::Hevc,
+            "mic" if value == "default" => settings.microphone = Some(Microphone::Default),
+            "mic" => settings.microphone = Some(Microphone::Device(value.into())),
             "cursor" => settings.show_cursor = value == "yes",
             "pause" => {
                 let (from, to) = value.split_once('-').ok_or("pause looks like 3-6")?;
@@ -110,7 +115,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     if memory {
         print_memory("before");
     }
-    let recording = Recording::start(source, settings, Path::new(&path))?;
+    let recording = Recording::start(source, settings.clone(), Path::new(&path))?;
     println!("recording: {settings:?}");
     for second in 1..=seconds {
         std::thread::sleep(Duration::from_secs(1));
@@ -135,6 +140,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         "{} frames, {} skipped, {} restarts",
         finished.frames, finished.skipped, finished.restarts
     );
+    if finished.microphone_lost {
+        println!("the microphone was disconnected");
+    }
+    for file in &finished.sound {
+        println!("sound: {}", file.display());
+    }
     println!("video: {}", finished.video.display());
     match finished.cursor {
         Ok(path) => println!("cursor log: {}", path.display()),

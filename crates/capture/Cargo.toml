@@ -16,13 +16,16 @@ libc = { version = "0.2", default-features = false }
 objc2 = { version = "=0.6.5", default-features = false, features = ["std", "exception"] }
 # The system cursor's shape, for the cursor log.
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSCursor", "NSGraphicsContext", "NSImage", "NSImageRep", "objc2-core-graphics"] }
-# Writes the video file.
-objc2-av-foundation = { version = "=0.3.2", default-features = false, features = ["std", "AVAssetWriter", "AVAssetWriterInput", "AVMediaFormat", "AVVideoSettings", "block2", "objc2-core-media", "objc2-core-video"] }
+# Writes the files and lists microphones.
+objc2-av-foundation = { version = "=0.3.2", default-features = false, features = ["std", "AVAsset", "AVAssetTrack", "AVAssetWriter", "AVAssetWriterInput", "AVAsynchronousKeyValueLoading", "AVCaptureDevice", "AVMediaFormat", "AVVideoSettings", "block2", "objc2-core-media", "objc2-core-video"] }
+# Converts microphone sound to 48 kHz.
+objc2-avf-audio = { version = "=0.3.2", default-features = false, features = ["std", "AVAudioBuffer", "AVAudioConverter", "AVAudioFormat", "AVAudioTypes", "block2", "objc2-core-audio-types"] }
+objc2-core-audio-types = { version = "=0.3.2", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
 objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std", "CFString"] }
 objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["std", "CGBitmapContext", "CGContext", "CGImage"] }
-objc2-core-media = { version = "=0.3.2", default-features = false, features = ["std", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime", "objc2-core-video"] }
+objc2-core-media = { version = "=0.3.2", default-features = false, features = ["std", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime", "objc2-core-audio-types", "objc2-core-video"] }
 objc2-core-video = { version = "=0.3.2", default-features = false, features = ["std", "CVBuffer", "CVImageBuffer", "CVPixelBuffer"] }
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSDictionary", "NSError", "NSString", "NSURL", "NSValue"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSEnumerator", "NSError", "NSString", "NSURL", "NSValue"] }
 screencapturekit = { version = "=12.0.2", features = ["macos_15_0"] }
 
 [dev-dependencies]

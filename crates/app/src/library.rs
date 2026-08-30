@@ -1,0 +1,291 @@
+//! The recordings on disk: where they are, what belongs to them, and how to change them.
+//!
+//! Next to `NAME.mp4` there can be `NAME.json` with details, `NAME.cursor.jsonl` with the pointer,
+//! and `NAME.system.m4a` and `NAME.mic.m4a` with separate sound. While a recording is running,
+//! `NAME.unfinished.json` is there and locked. One that is not locked is from a crash.
+
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use objc2_foundation::{
+    NSDate, NSDateFormatter, NSFileManager, NSString, NSURL, NSUserDefaults, ns_string,
+};
+use serde::{Deserialize, Serialize};
+
+const DETAILS: &str = "json";
+const UNFINISHED: &str = "unfinished.json";
+/// Everything that can belong to a video, by what replaces its extension.
+const COMPANIONS: [&str; 5] = [DETAILS, UNFINISHED, "cursor.jsonl", "system.m4a", "mic.m4a"];
+
+/// The setting for a folder that the user chose.
+const FOLDER: &str = "recordingsFolder";
+
+fn default_folder() -> io::Result<PathBuf> {
+    let home = std::env::home_dir().ok_or_else(|| io::Error::other("no home folder"))?;
+    Ok(home.join("Movies/Frame Recorder"))
+}
+
+/// Where recordings are: a folder that the user chose, or `Frame Recorder` in Movies.
+pub fn folder() -> io::Result<PathBuf> {
+    let chosen = NSUserDefaults::standardUserDefaults().stringForKey(&NSString::from_str(FOLDER));
+    let Some(chosen) = chosen else {
+        let folder = default_folder()?;
+        fs::create_dir_all(&folder)?;
+        return Ok(folder);
+    };
+    let folder = PathBuf::from(chosen.to_string());
+    if !folder.is_dir() {
+        let message = format!("the recordings folder {} is not there", folder.display());
+        return Err(io::Error::new(io::ErrorKind::NotFound, message));
+    }
+    Ok(folder)
+}
+
+/// Uses another folder from now on, or the default one. Older recordings stay where they are.
+pub fn choose_folder(folder: Option<&Path>) {
+    let defaults = NSUserDefaults::standardUserDefaults();
+    let key = NSString::from_str(FOLDER);
+    match folder {
+        Some(folder) => {
+            let folder = NSString::from_str(&folder.to_string_lossy());
+            // SAFETY: a string is a valid setting.
+            unsafe { defaults.setObject_forKey(Some(&folder), &key) };
+        }
+        None => defaults.removeObjectForKey(&key),
+    }
+}
+
+/// `date` as text, like `2026-12-23 at 10.15.30`.
+fn format_date(date: &NSDate, format: &NSString) -> String {
+    let formatter = NSDateFormatter::new();
+    formatter.setDateFormat(Some(format));
+    formatter.stringFromDate(date).to_string()
+}
+
+/// A path for a new recording, named after the current time.
+pub fn new_path() -> io::Result<PathBuf> {
+    let now = format_date(&NSDate::now(), ns_string!("yyyy-MM-dd 'at' HH.mm.ss"));
+    let folder = folder()?;
+    let mut path = folder.join(format!("Recording {now}.mp4"));
+    let mut copy = 2;
+    while path.exists() {
+        path = folder.join(format!("Recording {now} {copy}.mp4"));
+        copy += 1;
+    }
+    Ok(path)
+}
+
+/// What `NAME.json` says about a recording.
+#[derive(Debug, Serialize, Deserialize)]
+struct Details {
+    version: u32,
+    /// The display or window that was recorded.
+    source: String,
+    /// Seconds since 1970.
+    created: u64,
+    /// Seconds. Zero until the recording is finished.
+    length: f64,
+}
+
+impl Details {
+    fn read(path: &Path) -> Option<Self> {
+        serde_json::from_slice(&fs::read(path).ok()?).ok()
+    }
+
+    /// Replaces the file in one step, so that it is never half written.
+    fn write(&self, path: &Path) -> io::Result<()> {
+        let draft = path.with_extension("draft");
+        fs::write(&draft, serde_json::to_vec_pretty(self)?)?;
+        fs::rename(draft, path)
+    }
+}
+
+/// Marks a recording as running for as long as this exists.
+pub struct Running {
+    video: PathBuf,
+    details: Details,
+    /// Locked. macOS releases the lock when the process ends, however that happens.
+    _file: File,
+}
+
+impl Running {
+    pub fn start(video: &Path, source: &str) -> io::Result<Self> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let details = Details {
+            version: 1,
+            source: source.into(),
+            created: now.unwrap_or_default().as_secs(),
+            length: 0.0,
+        };
+        let mut file = File::create(video.with_extension(UNFINISHED))?;
+        // Some network disks cannot lock files. Recording there is still fine.
+        let _ = file.lock();
+        file.write_all(&serde_json::to_vec_pretty(&details)?)?;
+        Ok(Self {
+            video: video.into(),
+            details,
+            _file: file,
+        })
+    }
+
+    pub fn finish(mut self, length: Duration) -> io::Result<()> {
+        self.details.length = length.as_secs_f64();
+        self.details.write(&self.video.with_extension(DETAILS))?;
+        fs::remove_file(self.video.with_extension(UNFINISHED))
+    }
+}
+
+/// What became of a recording that was not finished properly.
+pub enum Recovered {
+    Saved(PathBuf),
+    /// Nothing could be played, so all of it was deleted.
+    Lost,
+}
+
+/// Saves what there is of an unfinished recording, and deletes the rest.
+pub fn recover(video: &Path) -> Recovered {
+    let unfinished = video.with_extension(UNFINISHED);
+    let Some(length) = capture::video_length(video) else {
+        for file in files_of(video) {
+            let _ = fs::remove_file(file);
+        }
+        return Recovered::Lost;
+    };
+    if let Some(mut details) = Details::read(&unfinished) {
+        details.length = length.as_secs_f64();
+        // Without its details, the recording is still in the list.
+        let _ = details.write(&video.with_extension(DETAILS));
+    }
+    let _ = fs::remove_file(unfinished);
+    Recovered::Saved(video.into())
+}
+
+/// Recovers all recordings that were interrupted by a crash.
+pub fn recover_all() -> Vec<Recovered> {
+    let Ok(entries) = folder().and_then(fs::read_dir) else {
+        return Vec::new();
+    };
+    let paths = entries.filter_map(|entry| Some(entry.ok()?.path()));
+    let videos = paths.filter_map(|path| {
+        let name = path.file_name()?.to_str()?;
+        let name = name.strip_suffix(UNFINISHED)?;
+        // Locked means that another copy of the app is recording it right now.
+        File::open(&path).ok()?.try_lock().ok()?;
+        Some(path.with_file_name(format!("{name}mp4")))
+    });
+    videos.map(|video| recover(&video)).collect()
+}
+
+/// A finished recording in the list.
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub video: PathBuf,
+    pub name: String,
+    pub created: String,
+    pub length: Option<Duration>,
+    /// Bytes, with everything that belongs to it.
+    pub size: u64,
+}
+
+/// All finished recordings, the newest first.
+pub fn list() -> io::Result<Vec<Entry>> {
+    let paths = fs::read_dir(folder()?)?.filter_map(|entry| Some(entry.ok()?.path()));
+    let videos = paths.filter(|path| {
+        let extension = path.extension().unwrap_or_default();
+        (extension == "mp4" || extension == "mov") && !path.with_extension(UNFINISHED).exists()
+    });
+    let mut entries: Vec<(u64, Entry)> = videos.filter_map(|video| entry(&video)).collect();
+    entries.sort_by_key(|(created, _)| std::cmp::Reverse(*created));
+    Ok(entries.into_iter().map(|(_, entry)| entry).collect())
+}
+
+fn entry(video: &Path) -> Option<(u64, Entry)> {
+    let details = Details::read(&video.with_extension(DETAILS));
+    let created = match &details {
+        Some(details) => details.created,
+        None => {
+            let created = fs::metadata(video).ok()?.created().ok()?;
+            created.duration_since(UNIX_EPOCH).ok()?.as_secs()
+        }
+    };
+    let date = NSDate::dateWithTimeIntervalSince1970(created as f64);
+    let sizes = files_of(video);
+    let sizes = sizes.iter().filter_map(|file| fs::metadata(file).ok());
+    let entry = Entry {
+        name: video.file_stem()?.to_string_lossy().into(),
+        created: format_date(&date, ns_string!("d MMM yyyy, HH:mm")),
+        length: match details {
+            Some(details) => Some(Duration::from_secs_f64(details.length.max(0.0))),
+            None => capture::video_length(video),
+        },
+        size: sizes.map(|file| file.len()).sum(),
+        video: video.into(),
+    };
+    Some((created, entry))
+}
+
+/// The video and everything that belongs to it, as far as it exists.
+fn files_of(video: &Path) -> Vec<PathBuf> {
+    let companions = COMPANIONS.map(|companion| video.with_extension(companion));
+    let mut files: Vec<_> = companions.into();
+    files.push(video.into());
+    files.retain(|file| file.exists());
+    files
+}
+
+/// Renames a recording with everything that belongs to it, and returns its new path.
+pub fn rename(video: &Path, name: &str) -> io::Result<PathBuf> {
+    let name = name.trim();
+    let invalid = |message: &str| io::Error::new(io::ErrorKind::InvalidInput, message);
+    if name.is_empty() || name.starts_with('.') {
+        return Err(invalid("a name cannot be empty or start with a dot"));
+    }
+    if name.contains(['/', ':']) {
+        return Err(invalid("a name cannot contain / or :"));
+    }
+    let old = video.file_stem().unwrap_or_default().to_string_lossy();
+    if name == old {
+        return Ok(video.into());
+    }
+    let moves: Vec<_> = files_of(video)
+        .into_iter()
+        .filter_map(|file| {
+            let ending = file.file_name()?.to_str()?.strip_prefix(&*old)?.to_owned();
+            Some((file.clone(), file.with_file_name(format!("{name}{ending}"))))
+        })
+        .collect();
+    // On most disks, a change of case finds the file itself.
+    let is_same = name.to_lowercase() == old.to_lowercase();
+    if !is_same && moves.iter().any(|(_, new)| new.exists()) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("there already is a recording named {name}"),
+        ));
+    }
+    for (done, (from, to)) in moves.iter().enumerate() {
+        if let Err(error) = fs::rename(from, to) {
+            // All or nothing.
+            for (from, to) in &moves[..done] {
+                let _ = fs::rename(to, from);
+            }
+            return Err(error);
+        }
+    }
+    let extension = video.extension().unwrap_or_default().to_string_lossy();
+    Ok(video.with_file_name(format!("{name}.{extension}")))
+}
+
+/// Moves a recording to the Trash with everything that belongs to it.
+pub fn trash(video: &Path) -> io::Result<()> {
+    let manager = NSFileManager::defaultManager();
+    // The video first. If that fails, nothing has changed.
+    for file in files_of(video).iter().rev() {
+        let url = NSURL::from_file_path(file).ok_or_else(|| io::Error::other("invalid path"))?;
+        manager
+            .trashItemAtURL_resultingItemURL_error(&url, None)
+            .map_err(|error| io::Error::other(error.localizedDescription().to_string()))?;
+    }
+    Ok(())
+}

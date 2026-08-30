@@ -16,6 +16,8 @@
 	<string>1</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>15.0</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Frame Recorder records your microphone only while you are recording with it turned on.</string>
 	<key>LSUIElement</key>
 	<true/>
 </dict>

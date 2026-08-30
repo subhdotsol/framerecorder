@@ -23,28 +23,34 @@ pub struct View<'a> {
     pub state: State,
     pub has_permission: bool,
     pub seconds: u64,
+    pub microphone: bool,
     pub system_audio: bool,
     pub show_pointer: bool,
     pub message: Option<&'a str>,
-    /// Whether the message is about a file that can be shown.
-    pub has_file: bool,
+    /// Whether the message is about a recording that can be played.
+    pub has_recording: bool,
 }
 
 pub struct Panel {
     window: Retained<NSPanel>,
     content: Retained<NSStackView>,
     pub source: Retained<NSPopUpButton>,
+    microphone: Retained<NSButton>,
     audio: Retained<NSButton>,
     pointer: Retained<NSButton>,
+    options: Retained<NSButton>,
     record: Retained<NSButton>,
     time: Retained<NSTextField>,
     pause: Retained<NSButton>,
     resume: Retained<NSButton>,
+    discard: Retained<NSButton>,
+    cancel: Retained<NSButton>,
     stop: Retained<NSButton>,
     permission: Retained<NSStackView>,
     message_row: Retained<NSStackView>,
     message: Retained<NSTextField>,
-    show_file: Retained<NSButton>,
+    play: Retained<NSButton>,
+    show_all: Retained<NSButton>,
 }
 
 /// One of the system's own icons. `name` must exist in macOS 15.
@@ -138,6 +144,11 @@ impl Panel {
             .widthAnchor()
             .constraintEqualToConstant(SOURCE_WIDTH)
             .setActive(true);
+        let microphone = icon(
+            &icon_symbol("mic.fill", "Microphone"),
+            "Record the microphone",
+            sel!(toggleMicrophone:),
+        );
         let audio = icon(
             &icon_symbol("speaker.wave.2.fill", "System audio"),
             "Record the sound of the Mac",
@@ -148,6 +159,12 @@ impl Panel {
             "Show the pointer in the video",
             sel!(togglePointer:),
         );
+        let options = icon(
+            &icon_symbol("ellipsis.circle", "Options"),
+            "Options",
+            sel!(showOptions:),
+        );
+        options.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
         let record = button(
             "Record",
             Some(&red_symbol("record.circle.fill")),
@@ -162,11 +179,13 @@ impl Panel {
         )));
         let pause = button("Pause", Some(&symbol("pause.fill", "")), sel!(togglePause:));
         let resume = button("Resume", Some(&symbol("play.fill", "")), sel!(togglePause:));
-        let stop = button(
-            "Stop",
-            Some(&red_symbol("stop.fill")),
-            sel!(toggleRecording:),
+        let discard = icon(
+            &icon_symbol("trash", "Discard"),
+            "Stop and move this recording to the Trash",
+            sel!(discardRecording:),
         );
+        let cancel = button("Cancel", None, sel!(stopRecording:));
+        let stop = button("Stop", Some(&red_symbol("stop.fill")), sel!(stopRecording:));
 
         let ask = NSTextField::labelWithString(ns_string!("Allow screen recording to start."), mtm);
         let settings = button("Open Settings", None, sel!(openSettings:));
@@ -176,16 +195,20 @@ impl Panel {
         )));
         let permission = stack(&[&ask, &settings, &reopen], row, mtm);
 
-        let controls: [&NSView; 10] = [
+        let controls: [&NSView; 14] = [
             &close,
             &source,
+            &microphone,
             &audio,
             &pointer,
+            &options,
             &record,
             &time,
             &pause,
             &resume,
+            &discard,
             &stop,
+            &cancel,
             &permission,
         ];
         let controls = stack(&controls, row, mtm);
@@ -197,8 +220,9 @@ impl Panel {
             NSLayoutPriorityRequired,
             NSLayoutConstraintOrientation::Horizontal,
         );
-        let show_file = button("Show in Finder", None, sel!(showFile:));
-        let message_row = stack(&[&message, &show_file], row, mtm);
+        let play = button("Play", None, sel!(playLast:));
+        let show_all = button("Recordings", None, sel!(showRecordings:));
+        let message_row = stack(&[&message, &play, &show_all], row, mtm);
 
         let content = stack(
             &[&controls, &message_row],
@@ -257,17 +281,22 @@ impl Panel {
             window,
             content,
             source,
+            microphone,
             audio,
             pointer,
+            options,
             record,
             time,
             pause,
             resume,
+            discard,
+            cancel,
             stop,
             permission,
             message_row,
             message,
-            show_file,
+            play,
+            show_all,
         }
     }
 
@@ -282,6 +311,12 @@ impl Panel {
 
     pub fn hide(&self) {
         self.window.orderOut(None);
+    }
+
+    /// Opens `menu` right above the options button.
+    pub fn open_options(&self, menu: &NSMenu) {
+        let above = NSPoint::new(0.0, self.options.bounds().size.height + MARGIN);
+        menu.popUpMenuPositioningItem_atLocation_inView(None, above, Some(&self.options));
     }
 
     /// Moves the controls to the bottom center of the main screen.
@@ -309,17 +344,29 @@ impl Panel {
         let is_running = matches!(view.state, State::Recording | State::Paused);
         self.permission
             .setHidden(view.has_permission || view.state != State::Idle);
-        for control in [&self.audio, &self.pointer, &self.record] {
+        for control in [
+            &self.microphone,
+            &self.audio,
+            &self.pointer,
+            &self.options,
+            &self.record,
+        ] {
             control.setHidden(!is_idle);
         }
         self.source.setHidden(!is_idle);
-        for control in [&self.pause, &self.resume, &self.stop] {
+        for control in [&self.discard, &self.stop] {
             control.setHidden(!is_running);
         }
         self.pause.setHidden(view.state != State::Recording);
         self.resume.setHidden(view.state != State::Paused);
+        self.cancel
+            .setHidden(!matches!(view.state, State::Countdown(_)));
         self.time.setHidden(view.state == State::Idle);
         match view.state {
+            State::Countdown(seconds) => {
+                let text = format!("Recording in {seconds}");
+                self.time.setStringValue(&NSString::from_str(&text));
+            }
             State::Starting => self.time.setStringValue(ns_string!("Starting…")),
             State::Saving => self.time.setStringValue(ns_string!("Saving…")),
             _ => self.set_time(view.seconds),
@@ -331,40 +378,43 @@ impl Panel {
         };
         self.time.setTextColor(Some(&color));
 
-        for (button, is_on, on, off) in [
+        for (button, is_on, what, on, off) in [
+            (
+                &self.microphone,
+                view.microphone,
+                "Microphone",
+                "mic.fill",
+                "mic.slash.fill",
+            ),
             (
                 &self.audio,
                 view.system_audio,
+                "System audio",
                 "speaker.wave.2.fill",
                 "speaker.slash.fill",
             ),
             (
                 &self.pointer,
                 view.show_pointer,
+                "Pointer",
                 "cursorarrow",
                 "cursorarrow.slash",
             ),
         ] {
-            let name = if is_on { on } else { off };
-            let what = if on == "cursorarrow" {
-                "Pointer"
+            let (name, state, color) = if is_on {
+                (on, "on", NSColor::controlAccentColor())
             } else {
-                "System audio"
+                (off, "off", NSColor::secondaryLabelColor())
             };
-            let state = if is_on { "on" } else { "off" };
             button.setImage(Some(&icon_symbol(name, &format!("{what} {state}"))));
-            let color = if is_on {
-                NSColor::controlAccentColor()
-            } else {
-                NSColor::secondaryLabelColor()
-            };
             button.setContentTintColor(Some(&color));
         }
 
         self.message_row.setHidden(view.message.is_none());
         self.message
             .setStringValue(&NSString::from_str(view.message.unwrap_or_default()));
-        self.show_file.setHidden(!view.has_file);
+        self.play.setHidden(!view.has_recording);
+        self.show_all.setHidden(!view.has_recording);
         self.fit();
     }
 

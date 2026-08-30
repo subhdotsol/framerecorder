@@ -15,8 +15,8 @@ use screencapturekit::prelude::{SCContentFilter, SCShareableContent, SCStream};
 
 use crate::cursor::CursorLog;
 use crate::timeline::{Timeline, now};
-use crate::writer::Writer;
-use crate::{Error, Frame, FrameExt, FrameStatus, Plan, Rect, Settings, Source};
+use crate::writer::{SoundSource, Sources, Writer};
+use crate::{Error, Frame, FrameExt, FrameStatus, Microphone, Plan, Rect, Settings, Source};
 
 /// How often the supervisor looks after the recording.
 const TICK: Duration = Duration::from_millis(250);
@@ -29,6 +29,8 @@ const STILL: i64 = 2_000_000_000;
 const STUCK: i64 = 1_500_000_000;
 /// A window cannot be asked for a frame, and rarely goes this long without one.
 const STILL_WINDOW: i64 = 5_000_000_000;
+/// A working microphone always sends sound, even if it is silent.
+const SILENT_MICROPHONE: i64 = 3_000_000_000;
 /// A file that runs out of space cannot be finished and does not play. So we stop while this many
 /// bytes are left.
 const MIN_FREE_SPACE: u64 = 200_000_000;
@@ -41,11 +43,13 @@ pub enum Codec {
     Hevc,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct RecordSettings {
     pub capture: Settings,
     pub codec: Codec,
     pub system_audio: bool,
+    /// With system audio as well, both are mixed into the video, and each also gets its own file.
+    pub microphone: Option<Microphone>,
     /// Whether the pointer is part of the picture. The cursor log is written either way, so that
     /// the editor can draw the pointer itself.
     pub show_cursor: bool,
@@ -65,6 +69,7 @@ impl Default for RecordSettings {
             },
             codec: Codec::default(),
             system_audio: false,
+            microphone: None,
             show_cursor: false,
             hide_app: false,
         }
@@ -108,6 +113,9 @@ pub(crate) struct Shared {
     /// New frames macOS delivered, and when the last one came.
     delivered: AtomicU64,
     last_frame: AtomicI64,
+    /// When the microphone last sent sound, and whether we gave up on it.
+    last_microphone: AtomicI64,
+    microphone_lost: AtomicBool,
     /// Why macOS ended the current stream.
     stream_error: Mutex<Option<SCError>>,
     stop: AtomicBool,
@@ -131,11 +139,15 @@ impl Shared {
         self.delivered.fetch_add(1, Ordering::Release);
     }
 
-    fn add_audio(&self, stream: u64, audio: Frame) {
-        if self.is_current(stream)
-            && let Some(start) = timestamp(&audio)
-        {
-            self.writer.lock().unwrap().add_audio(audio, start);
+    fn add_sound(&self, stream: u64, source: SoundSource, sound: &Frame) {
+        if !self.is_current(stream) {
+            return;
+        }
+        if let SoundSource::Microphone = source {
+            self.last_microphone.store(now(), Ordering::Release);
+        }
+        if let Some(start) = timestamp(sound) {
+            self.writer.lock().unwrap().add_sound(source, sound, start);
         }
     }
 
@@ -165,8 +177,14 @@ pub struct Recording {
 #[derive(Debug)]
 pub struct Finished {
     pub video: PathBuf,
+    pub length: Duration,
     /// The cursor log next to the video. It can fail without harming the video.
     pub cursor: io::Result<PathBuf>,
+    /// The sound of each source on its own, if there is more than one: `NAME.system.m4a` and
+    /// `NAME.mic.m4a`.
+    pub sound: Vec<PathBuf>,
+    /// The microphone was disconnected during the recording. The sound before that is there.
+    pub microphone_lost: bool,
     /// Why the recording ended before `stop`, if it did. The video is complete up to that point.
     pub ended_early: Option<Error>,
     /// How often the capture was replaced during the recording.
@@ -194,6 +212,7 @@ impl Recording {
             source,
             settings.capture,
             settings.system_audio,
+            settings.microphone,
             settings.show_cursor,
             settings.hide_app,
         )?;
@@ -202,7 +221,10 @@ impl Recording {
             path,
             plan.size,
             settings.codec,
-            settings.system_audio,
+            Sources {
+                system: plan.system_audio,
+                microphone: plan.microphone.is_some(),
+            },
             timeline.clone(),
         )
         .map_err(Error::Recording)?;
@@ -213,6 +235,8 @@ impl Recording {
             stream: AtomicU64::new(0),
             delivered: AtomicU64::new(0),
             last_frame: AtomicI64::new(now()),
+            last_microphone: AtomicI64::new(now()),
+            microphone_lost: AtomicBool::new(false),
             stream_error: Mutex::default(),
             stop: AtomicBool::new(false),
         });
@@ -234,6 +258,7 @@ impl Recording {
                     asked: None,
                     space_checked: Instant::now(),
                     restarts: 0,
+                    microphone_retried: false,
                 };
                 supervisor.open_stream()?;
                 Ok(supervisor)
@@ -245,7 +270,7 @@ impl Recording {
             }),
             Err(error) => {
                 // Nothing was recorded, so leave nothing behind.
-                let _ = std::fs::remove_file(path);
+                shared.writer.lock().unwrap().remove(path);
                 let _ = std::fs::remove_file(cursor_path);
                 Err(error)
             }
@@ -268,6 +293,11 @@ impl Recording {
     /// Length of the video so far, without pauses.
     pub fn elapsed(&self) -> Duration {
         Duration::from_nanos(self.shared.timeline.length().max(0) as u64)
+    }
+
+    /// Whether the microphone was disconnected. The recording continues without it.
+    pub fn has_lost_microphone(&self) -> bool {
+        self.shared.microphone_lost.load(Ordering::Acquire)
     }
 
     /// Whether the recording ended by itself. Its file is complete by then. Call `stop` to get it.
@@ -313,6 +343,7 @@ struct Supervisor {
     asked: Option<i64>,
     space_checked: Instant,
     restarts: u32,
+    microphone_retried: bool,
 }
 
 impl Supervisor {
@@ -355,7 +386,31 @@ impl Supervisor {
             let stuck = "macOS stopped sending pictures of the screen";
             return self.restart(Error::Recording(stuck.into()));
         }
+        self.check_microphone()
+    }
+
+    /// Continues without a microphone that was disconnected. One that is connected but sends
+    /// nothing gets another chance first.
+    fn check_microphone(&mut self) -> Result<(), Error> {
+        let quiet = now() - self.shared.last_microphone.load(Ordering::Acquire);
+        let Some(microphone) = &self.plan.microphone else {
+            return Ok(());
+        };
+        if quiet < SILENT_MICROPHONE {
+            return Ok(());
+        }
+        if microphone.exists() && !self.microphone_retried {
+            self.microphone_retried = true;
+            let silent = "the microphone stopped sending sound";
+            return self.restart(Error::Recording(silent.into()));
+        }
+        self.lose_microphone();
         Ok(())
+    }
+
+    fn lose_microphone(&mut self) {
+        self.plan.drop_microphone();
+        self.shared.microphone_lost.store(true, Ordering::Release);
     }
 
     /// Finds a capture that ended or got stuck without an error. Silence alone proves nothing,
@@ -412,18 +467,25 @@ impl Supervisor {
             // It has usually ended already, which is not an error here.
             let _ = old.stop_capture();
         }
+        // macOS refuses a stream with a microphone that is not there.
+        if self.plan.microphone.as_ref().is_some_and(|m| !m.exists()) {
+            self.lose_microphone();
+        }
+        self.shared.last_microphone.store(now(), Ordering::Release);
         self.shared.stream_error.lock().unwrap().take();
         self.asked = None;
         let delivered = self.shared.delivered.load(Ordering::Acquire);
 
-        let (frames, audio, errors) = (
+        let (frames, system, microphone, errors) = (
+            self.shared.clone(),
             self.shared.clone(),
             self.shared.clone(),
             self.shared.clone(),
         );
         let stream = self.plan.open(
             move |frame| frames.add_frame(number, &frame),
-            move |sample| audio.add_audio(number, sample),
+            move |sound| system.add_sound(number, SoundSource::System, &sound),
+            move |sound| microphone.add_sound(number, SoundSource::Microphone, &sound),
             move |error| {
                 if errors.is_current(number) {
                     *errors.stream_error.lock().unwrap() = Some(error);
@@ -457,10 +519,13 @@ impl Supervisor {
         }
         let cursor = self.cursor.stop();
         let mut writer = self.shared.writer.lock().unwrap();
-        writer.finish(end).map_err(Error::Recording)?;
+        let sound = writer.finish(end).map_err(Error::Recording)?;
         Ok(Finished {
             video: self.path,
+            length: Duration::from_nanos(end.max(0) as u64),
             cursor,
+            sound,
+            microphone_lost: self.shared.microphone_lost.load(Ordering::Acquire),
             ended_early,
             restarts: self.restarts,
             frames: writer.frames,
