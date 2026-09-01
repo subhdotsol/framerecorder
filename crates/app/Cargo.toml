@@ -12,16 +12,16 @@ block2 = "0.6"
 dispatch2 = "0.3"
 objc2 = { version = "=0.6.5", default-features = false, features = ["std"] }
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
-    "std", "NSAlert", "NSApplication", "NSBox", "NSButton", "NSButtonCell", "NSCell", "NSColor", "NSControl", "NSEvent", "NSFont", "NSFontDescriptor", "NSGraphics", "NSImage",
+    "std", "NSAlert", "NSApplication", "NSBezierPath", "NSBox", "NSButton", "NSButtonCell", "NSCell", "NSColor", "NSControl", "NSCursor", "NSEvent", "NSFont", "NSFontDescriptor", "NSGraphics", "NSImage",
     "NSImageCell", "NSImageView", "NSLayoutAnchor", "NSLayoutConstraint", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPanel", "NSParagraphStyle", "NSPopUpButton", "NSResponder",
     "NSRunningApplication", "NSSavePanel", "NSScreen", "NSScrollView", "NSStackView", "NSStatusBar", "NSStatusBarButton",
     "NSStatusItem", "NSTableColumn", "NSTableHeaderView", "NSTableView", "NSText", "NSTextField", "NSTextView", "NSUserInterfaceItemIdentification", "NSUserInterfaceLayout", "NSView", "NSVisualEffectView", "NSWindow", "NSWorkspace",
-    "block2", "objc2-core-foundation", "objc2-quartz-core",
+    "block2", "objc2-core-foundation", "objc2-core-graphics", "objc2-quartz-core",
 ] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = [
     "std", "NSArray", "NSDate", "NSDateFormatter", "NSDictionary", "NSEnumerator", "NSError", "NSFileManager", "NSFormatter", "NSIndexSet", "NSGeometry", "NSNotification", "NSObject", "NSString", "NSThread",
     "NSURL", "NSUserDefaults", "NSValue", "objc2-core-foundation",
 ] }
-objc2-quartz-core = { version = "=0.3.2", default-features = false, features = ["std", "CALayer", "objc2-core-foundation"] }
+objc2-quartz-core = { version = "=0.3.2", default-features = false, features = ["std", "CALayer", "objc2-core-foundation", "objc2-core-graphics"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

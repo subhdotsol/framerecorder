@@ -142,6 +142,8 @@ pub fn windows() -> Result<Vec<Window>, Error> {
 pub enum Source<'a> {
     Display(&'a Display),
     Window(&'a Window),
+    /// Part of a display, in points from its top left corner.
+    Area(&'a Display, Rect),
 }
 
 impl Source<'_> {
@@ -151,14 +153,14 @@ impl Source<'_> {
         CGMainDisplayID();
         let filter = SCContentFilter::create();
         let filter = match self {
-            Self::Display(display) if hide_app => {
+            Self::Display(display) | Self::Area(display, _) if hide_app => {
                 let apps = SCShareableContent::get()?.applications();
                 let own: Vec<_> = apps.iter().filter(|app| is_own(app)).collect();
                 filter
                     .with_display(&display.source)
                     .with_excluding_applications(&own, &[])
             }
-            Self::Display(display) => filter
+            Self::Display(display) | Self::Area(display, _) => filter
                 .with_display(&display.source)
                 .with_excluding_windows(&[]),
             Self::Window(window) => filter.with_window(&window.source),
@@ -170,7 +172,7 @@ impl Source<'_> {
     /// and then the real one makes macOS send a frame even if the screen is still. Setting the
     /// same filter again does nothing. Not known for windows.
     fn other_filter(self, hide_app: bool) -> Result<Option<SCContentFilter>, Error> {
-        let Self::Display(display) = self else {
+        let (Self::Display(display) | Self::Area(display, _)) = self else {
             return Ok(None);
         };
         let filter = SCContentFilter::create().with_display(&display.source);
@@ -184,6 +186,20 @@ impl Source<'_> {
         };
         Ok(Some(filter.build()?))
     }
+}
+
+/// `area` on whole pixels, within `display` and with an even size, which video encoders need.
+/// Otherwise macOS would have to scale the picture, which blurs it.
+fn align(display: &Display, area: Rect) -> Rect {
+    let along = |start: f64, length: f64, limit: u32| {
+        let limit = f64::from(limit & !1);
+        let length = ((length * display.scale / 2.0).round() * 2.0).clamp(2.0, limit);
+        let start = (start * display.scale).round().clamp(0.0, limit - length);
+        (start / display.scale, length / display.scale)
+    };
+    let (x, width) = along(area.origin.x, area.size.width, display.width);
+    let (y, height) = along(area.origin.y, area.size.height, display.height);
+    Rect::new(x, y, width, height)
 }
 
 fn is_own(app: &SCRunningApplication) -> bool {
@@ -230,7 +246,16 @@ impl Plan {
         hide_app: bool,
     ) -> Result<Self, Error> {
         let filter = source.filter(hide_app)?;
+        let area = match source {
+            Source::Area(display, area) => Some(align(display, area)),
+            _ => None,
+        };
         let (width, height) = settings.size.unwrap_or_else(|| match source {
+            Source::Area(display, area) => {
+                let size = align(display, area).size;
+                let pixels = |points: f64| (points * display.scale).round() as u32;
+                (pixels(size.width), pixels(size.height))
+            }
             Source::Display(display) => (display.width, display.height),
             Source::Window(_) => {
                 let size = filter.content_rect().size;
@@ -247,6 +272,9 @@ impl Plan {
             .with_fps(settings.fps)
             .with_queue_depth(settings.queue_depth)
             .with_shows_cursor(show_cursor);
+        if let Some(area) = area {
+            config = config.with_source_rect(area);
+        }
         // Fails only for a name with a null byte.
         let _ = config.set_color_space_name("kCGColorSpaceSRGB");
         if system_audio {

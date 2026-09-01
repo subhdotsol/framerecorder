@@ -3,6 +3,7 @@
 //! The UI sends commands and shows state. It never owns the recording pipeline.
 
 mod app;
+mod area;
 mod awake;
 mod controller;
 mod library;

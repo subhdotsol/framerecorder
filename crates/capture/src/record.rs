@@ -250,7 +250,7 @@ impl Recording {
                     plan,
                     stream: None,
                     window: match source {
-                        Source::Display(_) => None,
+                        Source::Display(_) | Source::Area(..) => None,
                         Source::Window(window) => Some(window.id),
                     },
                     path: path.to_owned(),

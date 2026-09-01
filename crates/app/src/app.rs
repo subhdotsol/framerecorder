@@ -14,6 +14,7 @@ use objc2_foundation::{
     NSNotification, NSNumber, NSObject, NSString, NSURL, NSUserDefaults, ns_string,
 };
 
+use crate::area::{Area, Selection};
 use crate::controller::{self, Command, Event, Request, State, Target, sentence};
 use crate::library;
 use crate::panel::{Panel, View, clock, symbol};
@@ -89,6 +90,9 @@ pub struct Ivars {
     has_permission: Cell<bool>,
     /// What to record, and its name.
     target: RefCell<(Target, String)>,
+    /// The area that was selected last, to come back to.
+    area: Cell<Option<Area>>,
+    selection: RefCell<Option<Selection>>,
     message: RefCell<Option<String>>,
     /// The last recording, while the message is about it.
     last: RefCell<Option<PathBuf>>,
@@ -178,7 +182,16 @@ define_class!(
 
         #[unsafe(method(chooseSource:))]
         fn choose_source(&self, sender: &NSPopUpButton) {
-            if let Some(item) = sender.selectedItem() {
+            let Some(item) = sender.selectedItem() else {
+                return;
+            };
+            if item.tag() == SELECT_AREA {
+                // The choice stays as it was until an area is selected.
+                self.show_target();
+                self.select_area();
+            } else if let Some(area) = self.ivars().area.get().filter(|_| item.tag() == LAST_AREA) {
+                self.choose_area(area);
+            } else {
                 let target = target_of_tag(item.tag());
                 *self.ivars().target.borrow_mut() = (target, item.title().to_string());
             }
@@ -302,14 +315,20 @@ define_class!(
     }
 );
 
-/// Menu items carry their target as a number: displays as their ID, windows as its negative.
+/// Menu items carry their target as a number: displays as their ID, windows as its negative, and
+/// these two.
+const SELECT_AREA: isize = isize::MAX;
+const LAST_AREA: isize = isize::MAX - 1;
+
 fn tag_of_target(target: Target) -> isize {
     match target {
         Target::Display(id) => id as isize,
         Target::Window(id) => -(id as isize),
+        Target::Area(_) => LAST_AREA,
     }
 }
 
+/// The display or window of a menu item.
 fn target_of_tag(tag: isize) -> Target {
     let id = tag.unsigned_abs() as u32;
     if tag < 0 {
@@ -319,17 +338,23 @@ fn target_of_tag(tag: isize) -> Target {
     }
 }
 
+fn name_of_area(area: Area) -> String {
+    format!("Area, {} × {}", area.width, area.height)
+}
+
+fn display_of(screen: &NSScreen) -> Option<u32> {
+    let number = screen
+        .deviceDescription()
+        .objectForKey(ns_string!("NSScreenNumber"))?;
+    Some(number.downcast::<NSNumber>().ok()?.as_u32())
+}
+
 /// The connected screens with their names. Unlike `capture::displays`, this needs no permission.
 fn screens(mtm: MainThreadMarker) -> Vec<(Target, String)> {
     let screens = NSScreen::screens(mtm);
     let screens = screens.iter().filter_map(|screen| {
-        let id = screen
-            .deviceDescription()
-            .objectForKey(ns_string!("NSScreenNumber"))?
-            .downcast::<NSNumber>()
-            .ok()?;
         let name = screen.localizedName().to_string();
-        Some((Target::Display(id.as_u32()), name))
+        Some((Target::Display(display_of(&screen)?), name))
     });
     screens.collect()
 }
@@ -361,6 +386,8 @@ impl App {
             seconds: Cell::default(),
             has_permission: Cell::new(true),
             target: RefCell::new(main.unwrap_or((Target::Display(0), "No display".into()))),
+            area: Cell::default(),
+            selection: RefCell::default(),
             message: RefCell::default(),
             last: RefCell::default(),
         });
@@ -486,9 +513,18 @@ impl App {
     /// Puts things right after a screen was connected or disconnected.
     fn check_screens(&self) {
         let screens = screens(self.mtm());
-        let is_gone = {
-            let (target, _) = &*self.ivars().target.borrow();
-            matches!(target, Target::Display(_)) && !screens.iter().any(|(id, _)| id == target)
+        // The overlays no longer fit the screens.
+        self.ivars().selection.take();
+        let is_gone = |display: u32| {
+            let display = Target::Display(display);
+            !screens.iter().any(|(target, _)| *target == display)
+        };
+        if self.ivars().area.get().is_some_and(|a| is_gone(a.display)) {
+            self.ivars().area.set(None);
+        }
+        let is_gone = match self.ivars().target.borrow().0 {
+            Target::Display(display) | Target::Area(Area { display, .. }) => is_gone(display),
+            Target::Window(_) => false,
         };
         if is_gone && let Some(main) = screens.into_iter().next() {
             *self.ivars().target.borrow_mut() = main;
@@ -725,6 +761,15 @@ impl App {
         for (target, name) in screens(self.mtm()) {
             add(target, &name);
         }
+        menu.addItem(&NSMenuItem::sectionHeaderWithTitle(
+            ns_string!("Area"),
+            self.mtm(),
+        ));
+        if let Some(area) = self.ivars().area.get() {
+            add(Target::Area(area), &name_of_area(area));
+        }
+        let select = self.add_item(menu, "Select Area…", None);
+        select.setTag(SELECT_AREA);
         let own = std::process::id();
         let windows = capture::windows().unwrap_or_default();
         // Windows without a title are usually helpers of a window that has one.
@@ -761,6 +806,32 @@ impl App {
                 .source
                 .selectItemWithTag(tag_of_target(current.0));
         }
+    }
+
+    fn select_area(&self) {
+        let mtm = self.mtm();
+        let screens = NSScreen::screens(mtm);
+        let screens = screens.iter();
+        let screens: Vec<_> = screens
+            .filter_map(|screen| Some((display_of(&screen)?, screen)))
+            .collect();
+        // Later, because the overlay cannot be removed while it handles a click.
+        let done = |area| {
+            on_main(move |app| {
+                app.ivars().selection.take();
+                if let Some(area) = area {
+                    app.choose_area(area);
+                }
+            });
+        };
+        let selection = Selection::start(self.ivars().area.get(), &screens, done, mtm);
+        *self.ivars().selection.borrow_mut() = Some(selection);
+    }
+
+    fn choose_area(&self, area: Area) {
+        self.ivars().area.set(Some(area));
+        *self.ivars().target.borrow_mut() = (Target::Area(area), name_of_area(area));
+        self.show_target();
     }
 
     /// Shows the chosen source without listing the others.

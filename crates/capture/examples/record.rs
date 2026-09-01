@@ -3,7 +3,7 @@
 //! cargo run --release -p capture --example record -- list
 //! cargo run --release -p capture --example record -- FILE [OPTION=VALUE]...
 //!
-//! Options: seconds=10 display=ID window=ID fps=90 queue=8 size=1920x1080 codec=h264|hevc
+//! Options: seconds=10 display=ID window=ID area=X,Y,WIDTH,HEIGHT fps=90 queue=8 size=1920x1080 codec=h264|hevc
 //! audio=yes mic=default|ID cursor=yes memory=no pause=SECOND-SECOND
 
 use std::error::Error;
@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use capture::{Codec, Microphone, RecordSettings, Recording, Source};
+use capture::{Codec, Microphone, RecordSettings, Recording, Rect, Source};
 use objc2_app_kit::NSApplication;
 
 /// Prints memory as counted by Apple's `footprint`, for this process and for the macOS processes
@@ -90,6 +90,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                 let id = value.parse()?;
                 let window = windows.iter().find(|w| w.id == id);
                 source = Source::Window(window.ok_or("no such window")?);
+            }
+            "area" => {
+                let numbers = value.split(',').map(str::parse::<f64>);
+                let numbers = numbers.collect::<Result<Vec<_>, _>>()?;
+                let ([x, y, width, height], Source::Display(display)) = (&numbers[..], source)
+                else {
+                    return Err("area looks like 0,0,800,600 and comes after display".into());
+                };
+                source = Source::Area(display, Rect::new(*x, *y, *width, *height));
             }
             "fps" => settings.capture.fps = value.parse()?,
             "queue" => settings.capture.queue_depth = value.parse()?,

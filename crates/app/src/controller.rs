@@ -6,8 +6,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use capture::{Error, RecordSettings, Recording, Source};
+use capture::{Error, RecordSettings, Recording, Rect, Source};
 
+use crate::area::Area;
 use crate::awake::Awake;
 use crate::library::{self, Recovered, Running};
 
@@ -16,6 +17,7 @@ use crate::library::{self, Recovered, Running};
 pub enum Target {
     Display(u32),
     Window(u32),
+    Area(Area),
 }
 
 /// Everything needed to start a recording.
@@ -289,11 +291,18 @@ fn open(request: Request) -> Result<Active, String> {
     let has_microphone = settings.microphone.is_some();
     let video = library::new_path().map_err(|e| sentence(&e.to_string()))?;
     let recording = match request.target {
-        Target::Display(id) => {
+        Target::Display(id) | Target::Area(Area { display: id, .. }) => {
             let displays = capture::displays().map_err(|e| explain(&e))?;
             let display = displays.iter().find(|d| d.id == id);
             let display = display.ok_or("That display is no longer connected.")?;
-            Recording::start(Source::Display(display), settings, &video)
+            let source = if let Target::Area(area) = request.target {
+                let [x, y, width, height] =
+                    [area.x, area.y, area.width, area.height].map(f64::from);
+                Source::Area(display, Rect::new(x, y, width, height))
+            } else {
+                Source::Display(display)
+            };
+            Recording::start(source, settings, &video)
         }
         Target::Window(id) => {
             let windows = capture::windows().map_err(|e| explain(&e))?;
