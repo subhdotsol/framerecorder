@@ -14,7 +14,7 @@ The goal is to deliver a responsive screen recording experience with minimal mem
 
 The application is being developed with the following capabilities in mind:
 
-- **Screen Recording:** Capture your entire display or individual windows.
+- **Screen Recording:** Capture an entire display, a single window or a selected area.
 - **Audio Recording:** Support for microphone and system audio.
 - **Hardware Encoding:** Leverage Apple's native media frameworks for efficient video encoding.
 - **Recording Management:** Save and manage recordings locally.
@@ -96,11 +96,19 @@ scripts/bundle.sh
 open "target/Frame Recorder.app"
 ```
 
+To build a DMG to share, or to replace it after a change:
+
+```bash
+scripts/dmg.sh
+```
+
+The app is not signed with an Apple developer certificate yet. On another Mac, macOS blocks it the first time: open it once, then allow it under System Settings > Privacy & Security. The DMG is for Macs with the same kind of processor as the one that built it.
+
 Recordings are saved to `Movies/Frame Recorder`, or to a folder you choose. Next to each video there can be separate sound files, a log of the pointer and a small file with details. Rename or delete recordings in the app to keep them together.
 
 ## License
 
-License information will be added before the first public release.
+[MIT](LICENSE)
 
 ---
 
