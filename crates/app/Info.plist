@@ -23,8 +23,6 @@
 	<key>NSCameraUsageDescription</key>
 	<string>Frame Recorder shows and records your camera only while you have it turned on.</string>
 	<!-- Gestures that add balloons to the picture need neural networks and 100 MB. -->
-	<key>NSCameraReactionEffectsEnabled</key>
-	<false/>
 	<key>NSCameraReactionEffectGesturesEnabledDefault</key>
 	<false/>
 	<key>NSSpeechRecognitionUsageDescription</key>
