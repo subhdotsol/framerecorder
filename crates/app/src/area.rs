@@ -11,6 +11,9 @@ use objc2_foundation::{
     NSArray, NSEdgeInsets, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, ns_string,
 };
 
+use crate::lang::{fill, t};
+use crate::theme;
+
 /// Smaller areas are most likely a mistake.
 const MIN_SIDE: f64 = 32.0;
 /// How far from an edge or corner the pointer still takes hold of it.
@@ -306,6 +309,8 @@ impl Overlay {
         let frame = NSRect::new(NSPoint::ZERO, screen.frame().size);
         // SAFETY: `initWithFrame:` of NSView.
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        // Its buttons are dark over every background, like the floating controls.
+        this.setAppearance(theme::dark().as_deref());
         this.add_controls();
         this
     }
@@ -316,13 +321,13 @@ impl Overlay {
         // SAFETY: `self` implements both actions, and the buttons are inside of it.
         let (confirm, cancel) = unsafe {
             let confirm = NSButton::buttonWithTitle_target_action(
-                ns_string!("Use Area"),
+                &NSString::from_str(t("Use Area")),
                 Some(self),
                 Some(sel!(useArea:)),
                 mtm,
             );
             let cancel = NSButton::buttonWithTitle_target_action(
-                ns_string!("Cancel"),
+                &NSString::from_str(t("Cancel")),
                 Some(self),
                 Some(sel!(cancelArea:)),
                 mtm,
@@ -340,12 +345,8 @@ impl Overlay {
             right: GAP,
         });
         bar.setTranslatesAutoresizingMaskIntoConstraints(true);
-        bar.setWantsLayer(true);
-        if let Some(layer) = bar.layer() {
-            layer.setBackgroundColor(Some(&NSColor::windowBackgroundColor().CGColor()));
-            layer.setCornerRadius(CORNER_RADIUS);
-        }
         self.addSubview(&bar);
+        theme::color_view(&bar, &NSColor::windowBackgroundColor(), CORNER_RADIUS);
         let _ = self.ivars().controls.set(Controls {
             bar,
             label,
@@ -369,13 +370,12 @@ impl Overlay {
         };
         let area = self.ivars().area.get();
         let text = match area {
-            None => "Drag to select an area".into(),
+            None => t("Drag to select an area").into(),
             Some(area) => {
-                let pixels = |points: f64| (points * self.ivars().scale).round();
-                format!(
-                    "{} × {} pixels",
-                    pixels(area.size.width),
-                    pixels(area.size.height)
+                let pixels = |points: f64| (points * self.ivars().scale).round().to_string();
+                fill(
+                    t("{} × {} pixels"),
+                    &[&pixels(area.size.width), &pixels(area.size.height)],
                 )
             }
         };

@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::path::Path;
 use std::ptr::{self, NonNull};
 
 use objc2::rc::Retained;
@@ -15,7 +14,8 @@ use objc2_metal::*;
 use crate::log::Log;
 use crate::motion::{Motion, View};
 use crate::paint::{self, CaptionSpace, Device, PointerImage, Texture};
-use crate::scene::{Background, ClickEffect, Color, Scene};
+use crate::reel::Reel;
+use crate::scene::{Background, ClickEffect, Color, Note, Point, Scene};
 
 pub type Reason = String;
 type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
@@ -35,7 +35,9 @@ const LEAN_SPEED: f32 = 0.5;
 const CLICK: f64 = 0.6;
 const CLICK_SIZE: f32 = 60.0;
 const HALO: Color = [1.0, 0.85, 0.25];
-/// Seconds in which a caption appears.
+/// The longest line of a text, compared with the width of the canvas.
+const NOTE_WIDTH: f64 = 0.8;
+/// Seconds in which a caption or a text appears.
 const FADE: f64 = 0.12;
 
 /// The colors of our own wallpapers, from the top to the bottom.
@@ -133,16 +135,24 @@ pub struct Renderer {
     scene: Scene,
     motion: Motion,
     log: Log,
+    /// The movement still is that of another log.
+    has_new_log: bool,
     /// The finished background. It is drawn once, and again after a change.
     backdrop: Option<Texture>,
     pointers: HashMap<String, Option<PointerImage>>,
     /// The caption on screen, by its number and that of the spoken word.
     caption: Option<(usize, Option<usize>, Texture, [f32; 2])>,
+    /// Texts that were on screen, by their number.
+    notes: HashMap<usize, (Note, Texture, [f32; 2])>,
 }
 
 /// The pictures that belong to one moment of the video.
 pub struct Pictures<'a> {
     pub screen: &'a CVPixelBuffer,
+    /// The size it was recorded in. The picture may have been made smaller, in another shape.
+    pub size: (u32, u32),
+    /// Only the recording itself is cropped, and not what was added.
+    pub is_cropped: bool,
     pub facecam: Option<&'a CVPixelBuffer>,
 }
 
@@ -154,7 +164,7 @@ impl Renderer {
             .newLibraryWithSource_options_error(&NSString::from_str(SHADER), None)
             .map_err(|error| error.localizedDescription().to_string())?;
         let pipeline = |name| pipeline(&device, &library, name);
-        let motion = Motion::new(&log, &scene.pointer, &scene.zooms, scene.crop, length);
+        let motion = Motion::new(&log, &scene, length);
         Ok(Self {
             cache: texture_cache(&device)?,
             gradient: pipeline("gradient")?,
@@ -168,9 +178,11 @@ impl Renderer {
             size,
             motion,
             log,
+            has_new_log: false,
             backdrop: None,
             pointers: HashMap::new(),
             caption: None,
+            notes: HashMap::new(),
             scene,
             device,
         })
@@ -188,14 +200,24 @@ impl Renderer {
         self.size
     }
 
+    /// Uses the pointer of another reel. The movement follows with the next scene.
+    pub(crate) fn set_log(&mut self, log: Log) {
+        self.log = log;
+        self.has_new_log = true;
+    }
+
     /// Changes the look.
     pub(crate) fn set_scene(&mut self, scene: Scene, length: f64) {
         let old = std::mem::replace(&mut self.scene, scene);
         let scene = &self.scene;
-        let has_moved = old.zooms != scene.zooms || old.crop != scene.crop;
+        let has_moved = std::mem::take(&mut self.has_new_log)
+            || old.zooms != scene.zooms
+            || old.crop != scene.crop
+            || old.pace != scene.pace
+            || old.connects_zooms != scene.connects_zooms;
         // Working out all movement again is quick, but not needed for a new color.
         if has_moved || old.pointer != scene.pointer {
-            self.motion = Motion::new(&self.log, &scene.pointer, &scene.zooms, scene.crop, length);
+            self.motion = Motion::new(&self.log, scene, length);
             self.pointers.clear();
         }
         self.caption = None;
@@ -208,6 +230,7 @@ impl Renderer {
         if size != self.size {
             self.size = size;
             self.caption = None;
+            self.notes.clear();
             self.pointers.clear();
             self.backdrop = None;
         }
@@ -247,10 +270,14 @@ impl Renderer {
         }
         let view = self.motion.view(time);
         let screen = self.planes(pictures.screen)?;
-        let size = picture_size(pictures.screen);
-        let [.., width, height] = self.scene.crop;
-        let area = self.screen_area(canvas, [size[0] * width, size[1] * height], view);
-        self.draw_screen(&encoder, canvas, area, view, &screen);
+        let size = [pictures.size.0 as f32, pictures.size.1 as f32];
+        let crop = if pictures.is_cropped {
+            self.scene.crop
+        } else {
+            [0.0, 0.0, 1.0, 1.0]
+        };
+        let area = self.screen_area(canvas, [size[0] * crop[2], size[1] * crop[3]], view);
+        self.draw_screen(&encoder, canvas, (area, crop), view, &screen);
         self.draw_pointer(&encoder, canvas, area, view, time);
         let facecam = pictures.facecam.filter(|_| self.scene.facecam.is_shown);
         let facecam = match facecam {
@@ -260,6 +287,7 @@ impl Renderer {
         if let Some((planes, size)) = &facecam {
             self.draw_facecam(&encoder, canvas, view, planes, *size);
         }
+        self.draw_notes(&encoder, canvas, time);
         self.draw_caption(&encoder, canvas, time);
         encoder.endEncoding();
         if let Some(show) = show {
@@ -282,10 +310,11 @@ impl Renderer {
             self.backdrop = Some(self.make_backdrop(commands)?);
         }
         let shape = self.shape(time).to_owned();
-        if self.shows_pointer() && !self.pointers.contains_key(&shape) {
+        if self.shows_pointer(time) && !self.pointers.contains_key(&shape) {
             let pointer = &self.scene.pointer;
             let level = self.scene.zooms.iter().map(|z| z.level).fold(1.0, f32::max);
-            let scale = f64::from(self.size.0) / self.points() * f64::from(pointer.size * level);
+            let scale =
+                f64::from(self.size.0) / self.points(time) * f64::from(pointer.size * level);
             let image = paint::pointer(
                 &self.device,
                 pointer.style,
@@ -299,6 +328,7 @@ impl Renderer {
             self.pointers.insert(shape, image);
         }
         self.prepare_caption(time);
+        self.prepare_notes(time);
         Ok(())
     }
 
@@ -327,10 +357,69 @@ impl Renderer {
             let words: Vec<&str> = caption.text.split_whitespace().collect();
             let has_times = words.len() == caption.words.len();
             let spoken = spoken.filter(|_| has_times);
-            let (texture, size) =
-                paint::caption(&self.device, &words, spoken, look.style, look.color, &space)?;
+            let (texture, size) = paint::caption(
+                &self.device,
+                &words,
+                spoken,
+                look.style,
+                look.color,
+                None,
+                &space,
+            )?;
             Some((i, now.and_then(|(_, spoken)| spoken), texture, size))
         });
+    }
+
+    /// The texts at `time`, with their number.
+    fn notes_at(&self, time: f64) -> impl Iterator<Item = (usize, &Note)> {
+        let notes = self.scene.notes.iter().enumerate();
+        notes.filter(move |(_, note)| note.start <= time && time < note.end)
+    }
+
+    /// The text at a point of the canvas, both from 0 to 1. Only for texts that were just drawn.
+    pub(crate) fn note_at(&self, time: f64, [x, y]: Point) -> Option<usize> {
+        let canvas = [self.size.0 as f32, self.size.1 as f32];
+        let is_hit = |(i, note): &(usize, &Note)| {
+            self.notes.get(i).is_some_and(|(_, _, [w, h])| {
+                (x - note.place[0]).abs() * canvas[0] <= w / 2.0
+                    && (y - note.place[1]).abs() * canvas[1] <= h / 2.0
+            })
+        };
+        // The last one is on top.
+        self.notes_at(time)
+            .filter(is_hit)
+            .last()
+            .map(|(number, _)| number)
+    }
+
+    fn prepare_notes(&mut self, time: f64) {
+        let looks_same = |a: &Note, b: &Note| {
+            a.text == b.text && a.size == b.size && a.color == b.color && a.style == b.style
+        };
+        let mut made = Vec::new();
+        for (i, note) in self.notes_at(time) {
+            let old = self.notes.get(&i);
+            if old.is_some_and(|(old, ..)| looks_same(old, note)) {
+                continue;
+            }
+            let space = CaptionSpace {
+                side: self.size.0.min(self.size.1).into(),
+                width: f64::from(self.size.0) * NOTE_WIDTH,
+                scale: note.size.into(),
+            };
+            let words: Vec<&str> = note.text.split_whitespace().collect();
+            let picture = paint::caption(
+                &self.device,
+                &words,
+                None,
+                note.style,
+                note.color,
+                Some(note.color),
+                &space,
+            );
+            made.extend(picture.map(|(texture, size)| (i, (note.clone(), texture, size))));
+        }
+        self.notes.extend(made);
     }
 
     /// One of our wallpapers, for choosing it.
@@ -413,8 +502,10 @@ impl Renderer {
     }
 
     /// How many points of the screen the picture is wide.
-    fn points(&self) -> f64 {
-        (self.log.width * f64::from(self.scene.crop[2])).max(1.0)
+    fn points(&self, time: f64) -> f64 {
+        let is_cropped = self.log.starts.get(1).is_none_or(|next| time < *next);
+        let part = if is_cropped { self.scene.crop[2] } else { 1.0 };
+        (self.log.width(time) * f64::from(part)).max(1.0)
     }
 
     fn shape(&self, time: f64) -> &str {
@@ -443,13 +534,13 @@ impl Renderer {
         &self,
         encoder: &Encoder,
         canvas: [f32; 2],
-        area: [f32; 4],
+        (area, source): ([f32; 4], [f32; 4]),
         view: View,
         planes: &Planes,
     ) {
         let quad = Quad {
             area,
-            source: self.scene.crop,
+            source,
             canvas,
             radius: self.scene.corner_radius.clamp(0.0, 0.5) * area[2].min(area[3]),
             opacity: 1.0,
@@ -475,8 +566,8 @@ impl Renderer {
         }
     }
 
-    fn shows_pointer(&self) -> bool {
-        self.scene.pointer.is_shown && !self.log.is_fixed
+    fn shows_pointer(&self, time: f64) -> bool {
+        self.scene.pointer.is_shown && !self.log.is_hidden(time)
     }
 
     fn draw_pointer(
@@ -488,12 +579,12 @@ impl Renderer {
         time: f64,
     ) {
         let pointer = &self.scene.pointer;
-        if !self.shows_pointer() {
+        if !self.shows_pointer(time) {
             return;
         }
         let is_inside = |at: [f32; 2]| at.iter().all(|at| (0.0..=1.0).contains(at));
         let place = |at: [f32; 2]| [area[0] + at[0] * area[2], area[1] + at[1] * area[3]];
-        let mut unit = area[2] / self.points() as f32;
+        let mut unit = area[2] / self.points(time) as f32;
         if pointer.keeps_size {
             unit /= view.scale;
         }
@@ -608,6 +699,27 @@ impl Renderer {
             0.5,
         );
         draw(encoder, &self.video, &quad, &planes.textures().each_ref());
+    }
+
+    fn draw_notes(&self, encoder: &Encoder, canvas: [f32; 2], time: f64) {
+        for (i, note) in self.notes_at(time) {
+            let Some((_, texture, [w, h])) = self.notes.get(&i) else {
+                continue;
+            };
+            let edge = (time - note.start).min(note.end - time);
+            let quad = Quad {
+                // On whole pixels, which keeps the text sharp.
+                area: [
+                    (canvas[0] * note.place[0] - w / 2.0).round(),
+                    (canvas[1] * note.place[1] - h / 2.0).round(),
+                    *w,
+                    *h,
+                ],
+                opacity: (edge / FADE).clamp(0.0, 1.0) as f32,
+                ..whole(canvas)
+            };
+            draw(encoder, &self.sprite, &quad, &[texture]);
+        }
     }
 
     fn draw_caption(&self, encoder: &Encoder, canvas: [f32; 2], time: f64) {
@@ -854,9 +966,12 @@ fn draw(encoder: &Encoder, pipeline: &Pipeline, quad: &Quad, textures: &[&Textur
     }
 }
 
-/// Loads what belongs to `video` and gets everything ready to draw it.
-pub fn open(video: &Path, scene: Scene, length: f64, size: (u32, u32)) -> Result<Renderer, Reason> {
-    let log =
-        Log::read(video).map_err(|error| format!("the pointer log cannot be read: {error}"))?;
-    Renderer::new(scene, log, length, size)
+/// Loads the pointer of the whole reel.
+pub(crate) fn log(reel: &Reel) -> Result<Log, Reason> {
+    Log::of(reel).map_err(|error| format!("the pointer log cannot be read: {error}"))
+}
+
+/// Gets everything ready to draw the clips of `reel`.
+pub fn open(reel: &Reel, scene: Scene, size: (u32, u32)) -> Result<Renderer, Reason> {
+    Renderer::new(scene, log(reel)?, reel.length(), size)
 }

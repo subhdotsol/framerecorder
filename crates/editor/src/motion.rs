@@ -4,7 +4,7 @@
 //! the preview and the exported file always agree, whichever frame is asked for first.
 
 use crate::log::Log;
-use crate::scene::{Focus, Point, Pointer, Zoom};
+use crate::scene::{Focus, Pace, Point, Pointer, Scene, Zoom};
 
 /// Steps per second.
 const RATE: f64 = 60.0;
@@ -19,9 +19,34 @@ const MIN_GAP: f64 = 1.0;
 const END: f64 = 0.7;
 const LEVEL: f32 = 1.8;
 
+/// Between closer zooms the camera may stay zoomed in.
+const CONNECTED: f64 = 1.5;
+
 /// How quickly the camera moves, in 1/s. It never overshoots.
-const ZOOM_SPEED: f32 = 7.0;
-const PAN_SPEED: f32 = 5.0;
+#[derive(Clone, Copy)]
+struct Speeds {
+    zoom_in: f32,
+    zoom_out: f32,
+    pan: f32,
+}
+
+impl Speeds {
+    fn of(pace: Pace) -> Self {
+        match pace {
+            Pace::Focused => Self {
+                zoom_in: 7.0,
+                zoom_out: 5.5,
+                pan: 5.0,
+            },
+            Pace::Cinematic => Self {
+                zoom_in: 3.6,
+                zoom_out: 2.8,
+                pan: 2.8,
+            },
+        }
+    }
+}
+
 /// The pointer moves the camera when it is closer than this to the edge of the picture.
 const SAFE_ZONE: f32 = 0.25;
 
@@ -89,25 +114,29 @@ pub struct Motion {
 }
 
 impl Motion {
-    /// Points are in the part of the picture that `crop` leaves.
-    pub fn new(
-        log: &Log,
-        pointer: &Pointer,
-        zooms: &[Zoom],
-        [left, top, width, height]: [f32; 4],
-        length: f64,
-    ) -> Self {
+    /// Points are in the part of the picture that the crop leaves. `length` is that of the reel.
+    pub fn new(log: &Log, scene: &Scene, length: f64) -> Self {
         let steps = (length * RATE).ceil() as usize + 1;
-        let place = |[x, y]: Point| [(x - left) / width, (y - top) / height];
-        let mut spots = spots(log, pointer, steps);
-        for spot in &mut spots {
-            spot.point = place(spot.point);
+        // Only the recording itself is cropped.
+        let cropped = log.starts.get(1).copied().unwrap_or(f64::INFINITY);
+        let [left, top, width, height] = scene.crop;
+        let place = |time: f64, [x, y]: Point| {
+            if time < cropped {
+                [(x - left) / width, (y - top) / height]
+            } else {
+                [x, y]
+            }
+        };
+        let mut spots = spots(log, &scene.pointer, steps);
+        for (step, spot) in spots.iter_mut().enumerate() {
+            spot.point = place(step as f64 / RATE, spot.point);
         }
         lean(&mut spots);
+        let clicks = log.clicks.iter().map(|(t, at)| (*t, place(*t, *at)));
         Self {
-            views: views(&spots, zooms, steps),
+            views: views(&spots, scene, &log.starts, steps),
+            clicks: clicks.collect(),
             spots,
-            clicks: log.clicks.iter().map(|(t, at)| (*t, place(*at))).collect(),
         }
     }
 
@@ -260,7 +289,20 @@ impl Follower {
     }
 }
 
-fn views(spots: &[Spot], zooms: &[Zoom], steps: usize) -> Vec<View> {
+/// The zoom at `time`, or the last one if the next one follows closely enough to stay zoomed in.
+fn zoom_at(zooms: &[Zoom], time: f64, connects: bool) -> Option<usize> {
+    let now = zooms.iter().position(|z| z.start <= time && time < z.end);
+    now.or_else(|| {
+        let last = zooms.iter().rposition(|z| z.end <= time)?;
+        let next = zooms.get(last + 1)?;
+        (connects && next.start - zooms[last].end <= CONNECTED).then_some(last)
+    })
+}
+
+fn views(spots: &[Spot], scene: &Scene, starts: &[f64], steps: usize) -> Vec<View> {
+    let zooms = &scene.zooms;
+    let speeds = Speeds::of(scene.pace);
+    let mut starts = starts.iter().skip(1).peekable();
     let still = |value| Follower { value, speed: 0.0 };
     let (mut x, mut y, mut scale) = (still(0.5), still(0.5), still(1.0));
     let mut target = [0.5, 0.5];
@@ -268,7 +310,12 @@ fn views(spots: &[Spot], zooms: &[Zoom], steps: usize) -> Vec<View> {
     (0..steps)
         .map(|step| {
             let time = step as f64 / RATE;
-            let zoom = zooms.iter().position(|z| z.start <= time && time < z.end);
+            if starts.next_if(|start| **start <= time).is_some() {
+                // Another video starts without the zoom of the one before.
+                (x, y, scale) = (still(0.5), still(0.5), still(1.0));
+                target = [0.5, 0.5];
+            }
+            let zoom = zoom_at(zooms, time, scene.connects_zooms);
             let level = zoom.map_or(1.0, |i| zooms[i].level.max(1.0));
             match zoom.map(|i| zooms[i].focus) {
                 Some(Focus::Point(point)) => target = point,
@@ -289,12 +336,17 @@ fn views(spots: &[Spot], zooms: &[Zoom], steps: usize) -> Vec<View> {
                 None => {}
             }
             current = zoom;
-            let scale = scale.step(level, ZOOM_SPEED).max(1.0);
+            let quickness = if level < scale.value {
+                speeds.zoom_out
+            } else {
+                speeds.zoom_in
+            };
+            let scale = scale.step(level, quickness).max(1.0);
             // Never looks past the edge of the screen.
             let edge = 0.5 / level;
             let center = [
-                x.step(target[0].clamp(edge, 1.0 - edge), PAN_SPEED),
-                y.step(target[1].clamp(edge, 1.0 - edge), PAN_SPEED),
+                x.step(target[0].clamp(edge, 1.0 - edge), speeds.pan),
+                y.step(target[1].clamp(edge, 1.0 - edge), speeds.pan),
             ];
             let edge = 0.5 / scale;
             View {
@@ -315,10 +367,54 @@ mod tests {
         Log {
             moves: vec![(0.0, [0.5, 0.5])],
             clicks: clicks.iter().map(|t| (*t, [0.9, 0.1])).collect(),
-            shapes: Vec::new(),
-            width: 1000.0,
-            is_fixed: false,
+            ..Log::default()
         }
+    }
+
+    fn scene(zooms: &[Zoom], crop: [f32; 4]) -> Scene {
+        Scene {
+            zooms: zooms.into(),
+            crop,
+            ..Scene::default()
+        }
+    }
+
+    #[test]
+    fn close_zooms_can_be_connected() {
+        let zoom = |start, end| Zoom {
+            start,
+            end,
+            level: 2.0,
+            focus: Focus::Point([0.5, 0.5]),
+        };
+        let mut scene = scene(&[zoom(1.0, 4.0), zoom(5.0, 7.0), zoom(10.0, 12.0)], WHOLE);
+        let motion = Motion::new(&log(&[]), &scene, 14.0);
+        assert!(motion.view(4.9).scale > 1.99, "stays zoomed in");
+        assert!(motion.view(9.5).scale < 1.05, "the next one is too far");
+        scene.connects_zooms = false;
+        assert!(Motion::new(&log(&[]), &scene, 14.0).view(4.9).scale < 1.2);
+        // The slow pace takes longer to get there.
+        scene.pace = Pace::Cinematic;
+        let slow = Motion::new(&log(&[]), &scene, 14.0).view(1.4).scale;
+        assert!(slow < motion.view(1.4).scale - 0.2);
+    }
+
+    #[test]
+    fn another_video_starts_fresh() {
+        let mut log = log(&[]);
+        log.moves = vec![(0.0, [0.9, 0.9]), (5.0, [0.5, 0.5])];
+        log.starts = vec![0.0, 5.0];
+        let zoom = Zoom {
+            start: 1.0,
+            end: 5.0,
+            level: 2.0,
+            focus: Focus::Pointer,
+        };
+        let motion = Motion::new(&log, &scene(&[zoom], [0.5, 0.5, 0.5, 0.5]), 8.0);
+        assert!(motion.view(4.9).scale > 1.9);
+        assert_eq!(motion.view(5.1).scale, 1.0);
+        // The crop is only for the recording itself.
+        assert!((motion.spot(7.0).unwrap().point[0] - 0.5).abs() < 0.01);
     }
 
     fn ranges(clicks: &[f64], length: f64) -> Vec<(f64, f64)> {
@@ -352,7 +448,7 @@ mod tests {
             level: 2.0,
             focus: Focus::Pointer,
         };
-        let motion = Motion::new(&log, &Pointer::default(), &[zoom], WHOLE, 8.0);
+        let motion = Motion::new(&log, &scene(&[zoom], WHOLE), 8.0);
         assert_eq!(motion.view(0.5).scale, 1.0);
         let view = motion.view(3.9);
         assert!((view.scale - 2.0).abs() < 0.01, "{view:?}");
@@ -376,14 +472,14 @@ mod tests {
             clicks: vec![(1.0, [0.5, 0.5])],
             ..Log::default()
         };
-        let motion = Motion::new(&log, &Pointer::default(), &[], WHOLE, 3.0);
+        let motion = Motion::new(&log, &scene(&[], WHOLE), 3.0);
         let spot = motion.spot(1.0).unwrap();
         assert!((spot.point[0] - 0.5).abs() < 0.001, "{spot:?}");
         assert!(motion.press(1.1) > 0.9 && motion.press(0.9) == 0.0);
         assert!(motion.click(0.9).is_none());
 
         // The right half of the picture.
-        let motion = Motion::new(&log, &Pointer::default(), &[], [0.5, 0.0, 0.5, 1.0], 3.0);
+        let motion = Motion::new(&log, &scene(&[], [0.5, 0.0, 0.5, 1.0]), 3.0);
         assert!(motion.spot(1.0).unwrap().point[0].abs() < 0.002);
     }
 }

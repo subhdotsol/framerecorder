@@ -50,7 +50,7 @@ impl Samples {
         };
         let words = ["Say", "it", "well"];
         let device = self.renderer.device();
-        let (texture, _) = paint::caption(device, &words, Some(1), style, color, &space)?;
+        let (texture, _) = paint::caption(device, &words, Some(1), style, color, None, &space)?;
         image(&texture)
     }
 }
@@ -88,6 +88,22 @@ fn image(texture: &Texture) -> Option<Retained<NSImage>> {
             &picture,
             CGSize::new(width as f64, height as f64),
         ))
+    }
+}
+
+/// Writes `picture` to a JPEG file. Says whether it worked.
+pub fn save(picture: &CGImage, path: &Path) -> bool {
+    let Some(url) = NSURL::from_file_path(path) else {
+        return false;
+    };
+    let kind = CFString::from_static_str("public.jpeg");
+    // SAFETY: one picture is announced, and one is added.
+    unsafe {
+        let Some(file) = CGImageDestination::with_url(url.as_ref(), &kind, 1, None) else {
+            return false;
+        };
+        file.add_image(picture, None);
+        file.finalize()
     }
 }
 

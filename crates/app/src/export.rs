@@ -13,8 +13,10 @@ use objc2_foundation::{
 use serde::{Deserialize, Serialize};
 
 use crate::app::{set_text_setting, text_setting};
-use crate::home::{accent, color_view, grey, label, pin};
+use crate::home::{color_view, label, pin};
+use crate::lang::{fill, later, t};
 use crate::panel::icon_symbol;
+use crate::theme::{accent, grey, white};
 use crate::widgets::{grid, named, spacer, stack, switch_row, text_button};
 
 /// Kept for the next video.
@@ -28,9 +30,9 @@ const GAP: f64 = 8.0;
 /// Name and longer side in pixels.
 const SIZES: [(&str, u32); 4] = [("HD", 1280), ("FHD", 1920), ("QHD", 2560), ("4K", 3840)];
 const GIF_SIZES: [(&str, u32); 4] = [
-    ("Small", 640),
-    ("Medium", 960),
-    ("Large", 1280),
+    (later("Small"), 640),
+    (later("Medium"), 960),
+    (later("Large"), 1280),
     ("FHD", 1920),
 ];
 const RATES: [u32; 3] = [24, 30, 60];
@@ -183,8 +185,11 @@ impl Export {
         let folder = folder(video);
         let name = video.file_stem().unwrap_or_default().to_string_lossy();
         let kind = if self.is_gif { "gif" } else { "mp4" };
-        let first = folder.join(format!("{name} edited.{kind}"));
-        let others = (2..).map(|number| folder.join(format!("{name} edited {number}.{kind}")));
+        let first = folder.join(format!("{}.{kind}", fill(t("{} edited"), &[&name])));
+        let others = (2..).map(|number| {
+            let name = fill(t("{} edited"), &[&name]);
+            folder.join(format!("{name} {number}.{kind}"))
+        });
         let mut files = std::iter::once(first).chain(others);
         files.find(|file| !file.exists()).unwrap_or_default()
     }
@@ -199,11 +204,6 @@ pub fn folder(video: &Path) -> PathBuf {
 
 pub fn choose_folder(folder: &Path) {
     set_text_setting(FOLDER, folder.to_str());
-}
-
-/// A blue color that is light enough for text on dark blue.
-fn chosen_text() -> Retained<NSColor> {
-    NSColor::colorWithSRGBRed_green_blue_alpha(0.45, 0.66, 1.0, 1.0)
 }
 
 /// A name, with a smaller line below it.
@@ -247,12 +247,8 @@ pub fn build(
         let button = text_button(name, size, target, sel!(clickExport:), mtm);
         button.setTag(tag(click));
         let is_chosen = export.is_chosen(click);
-        let color = if is_chosen { chosen_text() } else { grey(0.92) };
-        let back = if is_chosen {
-            NSColor::colorWithSRGBRed_green_blue_alpha(0.13, 0.2, 0.34, 1.0)
-        } else {
-            grey(0.19)
-        };
+        let color = if is_chosen { white() } else { grey(0.92) };
+        let back = if is_chosen { accent() } else { grey(0.19) };
         color_view(&button, &back, 10.0);
         button.setFont(Some(&NSFont::systemFontOfSize_weight(
             13.0,
@@ -264,9 +260,9 @@ pub fn build(
             button.setAttributedTitle(&two_lines(name, detail, &color));
         }
         let state = if is_chosen {
-            "selected"
+            t("selected")
         } else {
-            "not selected"
+            t("not selected")
         };
         // SAFETY: text is a valid value.
         unsafe { button.setAccessibilityValue(Some(&NSString::from_str(state))) };
@@ -307,7 +303,7 @@ pub fn build(
         .map(|(i, (name, long))| {
             let (width, height) = size_of(Some(*long));
             let detail = format!("{width} × {height}");
-            tile(name, Some(&detail), Click::Size(i), 2)
+            tile(t(name), Some(&detail), Click::Size(i), 2)
         })
         .collect();
     let rates = export.rates();
@@ -316,12 +312,12 @@ pub fn build(
         .enumerate()
         .map(|(i, rate)| tile(&rate.to_string(), None, Click::Rate(i), 3))
         .collect();
-    let size_name = label("Resolution", 13.0, true, 0.95, mtm);
+    let size_name = label(t("Resolution"), 13.0, true, 0.95, mtm);
     let size_head = stack(
         &[
             &size_name,
             &spacer(mtm),
-            &switch("Advanced", 124.0, Click::Advanced),
+            &switch(t("Advanced"), 124.0, Click::Advanced),
         ],
         true,
         GAP,
@@ -332,26 +328,27 @@ pub fn build(
         .constraintEqualToConstant(WIDTH)
         .setActive(true);
     let mut parts = vec![
-        named("Format", &formats, mtm),
+        named(t("Format"), &formats, mtm),
         stack(&[&size_head, &grid(&sizes, 2, GAP, mtm)], false, 7.0, mtm),
-        named("Frames per second", &grid(&rates, 3, GAP, mtm), mtm),
+        named(t("Frames per second"), &grid(&rates, 3, GAP, mtm), mtm),
     ];
     if export.is_advanced && export.is_gif {
-        parts.push(switch("Repeat forever", WIDTH, Click::Repeats));
+        parts.push(switch(t("Repeat forever"), WIDTH, Click::Repeats));
     } else if export.is_advanced {
         let codecs = [
-            tile("H.264", Some("Plays everywhere"), Click::Hevc(false), 2),
-            tile("HEVC", Some("Smaller, faster"), Click::Hevc(true), 2),
+            tile("H.264", Some(t("Plays everywhere")), Click::Hevc(false), 2),
+            tile("HEVC", Some(t("Smaller, faster")), Click::Hevc(true), 2),
         ];
         let (width, height) = size_of(None);
-        let original = format!("Size of the recording, {width} × {height}");
-        parts.push(named("Compression", &grid(&codecs, 2, GAP, mtm), mtm));
+        let (width, height) = (width.to_string(), height.to_string());
+        let original = fill(t("Size of the recording, {} × {}"), &[&width, &height]);
+        parts.push(named(t("Compression"), &grid(&codecs, 2, GAP, mtm), mtm));
         parts.push(switch(&original, WIDTH, Click::Original));
     }
 
     let folder = folder(video);
     let name = folder.file_name().unwrap_or_default().to_string_lossy();
-    let place = label(&format!("Saved in {name}"), 12.0, false, 0.6, mtm);
+    let place = label(&fill(t("Saved in {}"), &[&name]), 12.0, false, 0.6, mtm);
     place.setToolTip(folder.to_str().map(NSString::from_str).as_deref());
     place.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
     place
@@ -359,7 +356,7 @@ pub fn build(
         .constraintLessThanOrEqualToConstant(WIDTH - 90.0)
         .setActive(true);
     let change = text_button(
-        "Change…",
+        t("Change…"),
         NSSize::new(74.0, 24.0),
         target,
         sel!(chooseExportFolder:),
@@ -373,14 +370,14 @@ pub fn build(
     parts.push(place);
 
     let title = if export.is_gif {
-        "Export GIF"
+        t("Export GIF")
     } else {
-        "Export Video"
+        t("Export Video")
     };
     let size = NSSize::new(WIDTH, 40.0);
     let start = text_button(title, size, target, sel!(startExport:), mtm);
     color_view(&start, &accent(), 10.0);
-    start.setContentTintColor(Some(&grey(1.0)));
+    start.setContentTintColor(Some(&white()));
     start.setFont(Some(&NSFont::boldSystemFontOfSize(14.0)));
     start.setImage(Some(&icon_symbol("square.and.arrow.down", "")));
     start.setImagePosition(NSCellImagePosition::ImageLeading);

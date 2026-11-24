@@ -10,6 +10,7 @@ use capture::{Error, RecordSettings, Recording, Rect, Source};
 
 use crate::area::Area;
 use crate::awake::Awake;
+use crate::lang::{fill, t};
 use crate::library::{self, Recovered, Running};
 
 /// What to record, by the ID macOS gives it.
@@ -211,7 +212,7 @@ impl<F: Fn(Event)> Controller<F> {
             && active.recording.has_lost_microphone()
         {
             active.has_microphone = false;
-            let message = "The microphone is not connected. The recording continues without it.";
+            let message = t("The microphone is not connected. The recording continues without it.");
             (self.send)(Event::Warning(message.into()));
         }
     }
@@ -238,8 +239,9 @@ impl<F: Fn(Event)> Controller<F> {
         let result = match active.save() {
             Event::Saved(..) => match library::trash(&video) {
                 Ok(()) => Event::Discarded,
-                Err(error) => Event::Failed(sentence(&format!(
-                    "could not move the recording to the Trash: {error}"
+                Err(error) => Event::Failed(sentence(&fill(
+                    t("could not move the recording to the Trash: {}"),
+                    &[&error.to_string()],
                 ))),
             },
             // There is nothing left to move.
@@ -253,12 +255,14 @@ impl<F: Fn(Event)> Controller<F> {
         for recovered in library::recover_all() {
             (self.send)(match recovered {
                 Recovered::Saved(video) => {
-                    let reason = "The app was closed during this recording.";
+                    let reason = t("The app was closed during this recording.");
                     Event::Saved(video, Some(ended_early(reason)))
                 }
                 Recovered::Lost => {
-                    let message = "The app was closed right after a recording started. Nothing of \
-                                   it could be saved.";
+                    let message = t(
+                        "The app was closed right after a recording started. Nothing of it could \
+                         be saved.",
+                    );
                     Event::Failed(message.into())
                 }
             });
@@ -273,7 +277,7 @@ impl Active {
                 let problem = match &finished.ended_early {
                     Some(reason) => Some(ended_early(&explain(reason))),
                     None if self.has_camera && finished.camera.is_none() => {
-                        Some("The camera sent no pictures.".into())
+                        Some(t("The camera sent no pictures.").into())
                     }
                     None => None,
                 };
@@ -304,7 +308,7 @@ fn open(request: Request) -> Result<Active, String> {
         Target::Display(id) | Target::Area(Area { display: id, .. }) => {
             let displays = capture::displays().map_err(|e| explain(&e))?;
             let display = displays.iter().find(|d| d.id == id);
-            let display = display.ok_or("That display is no longer connected.")?;
+            let display = display.ok_or_else(|| t("That display is no longer connected."))?;
             let source = if let Target::Area(area) = request.target {
                 let [x, y, width, height] =
                     [area.x, area.y, area.width, area.height].map(f64::from);
@@ -317,7 +321,7 @@ fn open(request: Request) -> Result<Active, String> {
         Target::Window(id) => {
             let windows = capture::windows().map_err(|e| explain(&e))?;
             let window = windows.iter().find(|w| w.id == id);
-            let window = window.ok_or("That window is no longer open.")?;
+            let window = window.ok_or_else(|| t("That window is no longer open."))?;
             Recording::start(Source::Window(window), settings, &video)
         }
     };
@@ -335,13 +339,16 @@ fn open(request: Request) -> Result<Active, String> {
 }
 
 fn ended_early(reason: &str) -> String {
-    format!("The recording ended early. {reason}")
+    fill(t("The recording ended early. {}"), &[reason])
 }
 
 /// An error as a sentence for the user.
 fn explain(error: &Error) -> String {
     let text = match error {
-        Error::Capture(error) => format!("macOS could not capture the screen: {error}"),
+        Error::Capture(error) => fill(
+            t("macOS could not capture the screen: {}"),
+            &[&error.to_string()],
+        ),
         Error::Recording(reason) => reason.clone(),
         Error::File(error) => error.to_string(),
     };
@@ -350,7 +357,9 @@ fn explain(error: &Error) -> String {
 
 /// `text` with a capital letter and one full stop.
 pub fn sentence(text: &str) -> String {
-    let mut letters = text.trim_end_matches('.').chars();
+    let mut letters = text.trim_end_matches(['.', '。']).chars();
     let first = letters.next().map(|c| c.to_uppercase().to_string());
-    format!("{}{}.", first.unwrap_or_default(), letters.as_str())
+    let text = first.unwrap_or_default() + letters.as_str();
+    // Some languages have another full stop.
+    fill(t("{}."), &[&text])
 }

@@ -218,8 +218,20 @@ pub fn text_button(
     let button =
         unsafe { NSButton::buttonWithTitle_target_action(&title, Some(target), Some(action), mtm) };
     flat(&button, size, 0.15);
-    button.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+    fit_text(&button, size.width);
     button
+}
+
+/// Uses the largest letters with which the title fits. Some languages need more room than others.
+fn fit_text(button: &NSButton, width: f64) {
+    for size in [12.0, 11.0, 10.0, 9.0] {
+        button.setFont(Some(&NSFont::systemFontOfSize(size)));
+        if button.attributedTitle().size().width <= width - 8.0 {
+            return;
+        }
+    }
+    // The whole title can still be read.
+    button.setToolTip(Some(&button.title()));
 }
 
 /// Shows whether a button is the chosen one of its group.
@@ -287,25 +299,32 @@ impl Page {
     }
 }
 
-/// `content` in a scroll view that is `width` wide and as high as its place.
-pub fn scrolling(
-    content: &NSView,
-    width: f64,
-    margin: f64,
-    mtm: MainThreadMarker,
-) -> Retained<NSScrollView> {
+/// `content` in the middle of a scroll view, which is as large as its place.
+pub fn scrolling(content: &NSView, margin: f64, mtm: MainThreadMarker) -> Retained<NSScrollView> {
     let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), NSRect::ZERO);
     scroll.setDrawsBackground(false);
     scroll.setHasVerticalScroller(true);
     scroll.setAutohidesScrollers(true);
     scroll.setScrollerStyle(NSScrollerStyle::Overlay);
     let page = Page::new(mtm);
-    crate::home::pin(content, &page, [margin; 4]);
+    content.setTranslatesAutoresizingMaskIntoConstraints(false);
+    page.addSubview(content);
     page.setTranslatesAutoresizingMaskIntoConstraints(false);
     scroll.setDocumentView(Some(&page));
-    page.widthAnchor()
-        .constraintEqualToConstant(width)
-        .setActive(true);
+    let constraints = [
+        content
+            .topAnchor()
+            .constraintEqualToAnchor_constant(&page.topAnchor(), margin),
+        content
+            .bottomAnchor()
+            .constraintEqualToAnchor_constant(&page.bottomAnchor(), -margin),
+        content
+            .centerXAnchor()
+            .constraintEqualToAnchor(&page.centerXAnchor()),
+        page.widthAnchor()
+            .constraintEqualToAnchor(&scroll.contentView().widthAnchor()),
+    ];
+    NSLayoutConstraint::activateConstraints(&NSArray::from_retained_slice(&constraints));
     scroll
 }
 

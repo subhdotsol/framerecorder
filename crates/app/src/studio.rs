@@ -8,19 +8,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use dispatch2::{DispatchQueue, DispatchTime};
-use editor::cuts::Cuts;
+use editor::cuts::{Cuts, Part};
 use editor::export::{ExportSettings, Outcome};
 use editor::log::Log;
+use editor::mix;
 use editor::motion::suggest_zooms;
 use editor::preview::Preview;
 use editor::samples::Samples;
-use editor::scene::{Background, Focus, Scene, Zoom};
+use editor::scene::{Background, CaptionStyle, Extra, Focus, Note, Scene, Sound, Zoom};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::*;
 use objc2_foundation::{
-    NSArray, NSNotification, NSObject, NSPoint, NSRect, NSRectEdge, NSRunLoop,
+    NSArray, NSAttributedString, NSNotification, NSObject, NSPoint, NSRect, NSRectEdge, NSRunLoop,
     NSRunLoopCommonModes, NSSize, NSString, NSURL, ns_string,
 };
 use objc2_quartz_core::{CADisplayLink, CATransaction};
@@ -28,14 +29,19 @@ use objc2_quartz_core::{CADisplayLink, CATransaction};
 use crate::controller::sentence;
 use crate::crop::Crop;
 use crate::export::{self, Export};
-use crate::home::{Made, accent, color_view, grey, label, pin};
+use crate::home::{Made, color_view, label, pin};
+use crate::lang::{fill, later, t};
 use crate::library;
 use crate::look;
 use crate::panel::{clock, icon_symbol};
-use crate::panels::{self, Panels};
+use crate::panels::{self, Choice, Panels};
 use crate::rail::Rail;
+use crate::settings::NOT_IN_DOCK;
+use crate::shortcuts::{self, Action};
+use crate::stage::Stage;
+use crate::theme::{self, accent, grey, white};
 use crate::tracks::{self, Tracks};
-use crate::widgets::{Page, icon_button, spacer, stack, text_button};
+use crate::widgets::{icon_button, slider, small_symbol, spacer, stack, text_button};
 
 const SIZE: NSSize = NSSize::new(1320.0, 840.0);
 const MIN_SIZE: NSSize = NSSize::new(980.0, 620.0);
@@ -49,9 +55,16 @@ const STEP: Duration = Duration::from_millis(700);
 const MAX_STEPS: usize = 100;
 /// Length of a zoom that is added by hand.
 const NEW_ZOOM: f64 = 3.0;
+const NEW_NOTE: f64 = 3.0;
+/// Music should not drown a voice.
+const NEW_VOLUME: f64 = 0.6;
+/// Points in the bars of a sound.
+const WAVE: usize = 2000;
+/// As many recordings as fit into a menu.
+const RECENT: usize = 15;
 
 const SHAPES: [(&str, Option<(u32, u32)>); 8] = [
-    ("Auto", None),
+    (later("Auto"), None),
     ("16:9", Some((16, 9))),
     ("9:16", Some((9, 16))),
     ("1:1", Some((1, 1))),
@@ -60,6 +73,9 @@ const SHAPES: [(&str, Option<(u32, u32)>); 8] = [
     ("16:10", Some((16, 10))),
     ("21:9", Some((21, 9))),
 ];
+/// A menu item: its title, what it does, its key and what is held with it.
+type Shortcut = (&'static str, Sel, String, NSEventModifierFlags);
+
 /// What the user has clicked on in the timeline, by its number.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Selection {
@@ -67,6 +83,8 @@ pub enum Selection {
     Nothing,
     Zoom(usize),
     Part(usize),
+    Note(usize),
+    Sound(usize),
 }
 
 #[derive(Default)]
@@ -78,7 +96,6 @@ struct History {
 
 pub struct Ivars {
     video: PathBuf,
-    length: f64,
     scene: RefCell<Scene>,
     history: RefCell<History>,
     preview: RefCell<Preview>,
@@ -104,10 +121,12 @@ pub struct Ivars {
 
 struct Views {
     window: Retained<NSWindow>,
-    stage: Retained<NSView>,
+    stage: Retained<Stage>,
     crop: Retained<Crop>,
     tracks: Retained<Tracks>,
     panels: Panels,
+    /// Holds the page of the panels that is shown.
+    side: Retained<NSView>,
     rail: Retained<Rail>,
     shape: Retained<NSPopUpButton>,
     crop_button: Retained<NSButton>,
@@ -117,6 +136,8 @@ struct Views {
     time: Retained<NSTextField>,
     length: Retained<NSTextField>,
     remove: Retained<NSButton>,
+    /// How far the timeline is zoomed in.
+    scale: Retained<NSSlider>,
     undo: Retained<NSButton>,
     redo: Retained<NSButton>,
     message: Retained<NSTextField>,
@@ -170,9 +191,40 @@ define_class!(
             self.fit();
         }
 
+        // The appearance may have been changed in the settings, which are in another process.
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn did_become_key(&self, _: &NSNotification) {
+            theme::apply(&NSApplication::sharedApplication(self.mtm()));
+            self.add_menu();
+        }
+
         #[unsafe(method(windowShouldClose:))]
         fn should_close(&self, _: &NSWindow) -> bool {
             self.may_close()
+        }
+    }
+
+    unsafe impl NSControlTextEditingDelegate for Studio {
+        // The video shows a text while it is typed.
+        #[unsafe(method(controlTextDidChange:))]
+        fn text_did_change(&self, _: &NSNotification) {
+            let text = self.panels(|panels| panels.note.stringValue().to_string());
+            if let (Selection::Note(number), Some(text)) = (self.selection(), text) {
+                self.change(|scene| scene.notes[number].text = text);
+            }
+        }
+    }
+
+    unsafe impl NSTextFieldDelegate for Studio {}
+
+    unsafe impl NSMenuItemValidation for Studio {
+        // While a text is typed, a key without Command is a letter and not a shortcut.
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
+            let held = NSEventModifierFlags::Command | NSEventModifierFlags::Control;
+            let is_letter = !item.keyEquivalent().is_empty()
+                && !item.keyEquivalentModifierMask().intersects(held);
+            !(is_letter && self.is_typing())
         }
     }
 
@@ -230,8 +282,8 @@ define_class!(
                 panels.values.get(control.tag() as usize).map(|(value, _)| *value)
             });
             if let Some(value) = value.flatten() {
-                let (zoom, number) = (self.selected_zoom(), control.doubleValue());
-                self.change(|scene| value.write(scene, zoom, number));
+                let (selection, number) = (self.selection(), control.doubleValue());
+                self.change_selected(|scene| value.write(scene, selection, number));
             }
         }
 
@@ -242,7 +294,8 @@ define_class!(
                 choices.get(button.tag() as usize).map(|(choice, _)| choice.clone())
             });
             if let Some(choice) = choice.flatten() {
-                self.change(|scene| choice.apply(scene));
+                let selection = self.selection();
+                self.change_selected(|scene| choice.apply(scene, selection));
             }
         }
 
@@ -251,7 +304,9 @@ define_class!(
             let Some(color) = panels::color_of(well) else {
                 return;
             };
+            let selection = self.selection();
             self.change(|scene| match well.tag() {
+                panels::NOTE_WELL => Choice::NoteColor(color).apply(scene, selection),
                 panels::CLICK_WELL => scene.pointer.click_color = color,
                 panels::CAPTION_WELL => scene.caption_look.color = color,
                 _ => scene.background = Background::Color(color),
@@ -269,8 +324,8 @@ define_class!(
         #[unsafe(method(chooseImage:))]
         fn choose_image(&self, _: Option<&AnyObject>) {
             let panel = NSOpenPanel::openPanel(self.mtm());
-            panel.setPrompt(Some(ns_string!("Use")));
-            panel.setMessage(Some(ns_string!("Choose a picture for the background.")));
+            panel.setPrompt(Some(&NSString::from_str(t("Use"))));
+            panel.setMessage(Some(&NSString::from_str(t("Choose a picture for the background."))));
             if panel.runModal() != NSModalResponseOK {
                 return;
             }
@@ -324,10 +379,11 @@ define_class!(
             let mut zooms = self.zooms();
             let place = zooms.partition_point(|zoom| zoom.start <= now);
             let from = place.checked_sub(1).map_or(0.0, |i| zooms[i].end).max(now);
-            let to = zooms.get(place).map_or(self.recorded(), |next| next.start);
+            let end = self.cuts().source_of(now).1;
+            let to = zooms.get(place).map_or(end, |next| next.start.min(end));
             let to = to.min(from + NEW_ZOOM);
             if to - from < 0.5 {
-                return self.say("There is no room for a zoom here.");
+                return self.say(t("There is no room for a zoom here."));
             }
             zooms.insert(
                 place,
@@ -348,7 +404,122 @@ define_class!(
             if cuts.split(self.time()) {
                 self.set_cuts(&cuts);
             } else {
-                self.say("Move the red line to where you want to split.");
+                self.say(t("Move the red line to where you want to split."));
+            }
+        }
+
+        /// Leaves out what is before the red line in its clip.
+        #[unsafe(method(trimStart:))]
+        fn trim_start(&self, _: Option<&AnyObject>) {
+            self.trim_here(true);
+        }
+
+        #[unsafe(method(trimEnd:))]
+        fn trim_end(&self, _: Option<&AnyObject>) {
+            self.trim_here(false);
+        }
+
+        #[unsafe(method(duplicateSelected:))]
+        fn duplicate_selected(&self, _: Option<&AnyObject>) {
+            match self.selection() {
+                Selection::Part(number) => {
+                    let mut cuts = self.cuts();
+                    cuts.duplicate(number);
+                    self.set_cuts(&cuts);
+                    self.select(Selection::Part(number + 1));
+                }
+                Selection::Note(number) => {
+                    let mut note = self.scene().notes[number].clone();
+                    // A little lower, so that it can be seen.
+                    note.place[1] = (note.place[1] + 0.1).min(0.95);
+                    self.add_note(note);
+                }
+                Selection::Zoom(_) | Selection::Sound(_) | Selection::Nothing => {
+                    self.say(t("Choose a clip or a text to duplicate."));
+                }
+            }
+        }
+
+        /// The menu of everything that can be added.
+        #[unsafe(method(showAdd:))]
+        fn show_add(&self, button: &NSButton) {
+            let mtm = self.mtm();
+            let menu = NSMenu::new(mtm);
+            let clips = NSMenu::new(mtm);
+            let own = &self.ivars().video;
+            let recordings = library::list().unwrap_or_default().into_iter();
+            for entry in recordings.filter(|entry| entry.video != *own).take(RECENT) {
+                let item = self.menu_item(&clips, &entry.name, sel!(addRecording:), "film");
+                let path = NSString::from_str(&entry.video.to_string_lossy());
+                // SAFETY: any object can be represented.
+                unsafe { item.setRepresentedObject(Some(&path)) };
+            }
+            if clips.numberOfItems() > 0 {
+                let icon = "film.stack";
+                let item = self.menu_item(&menu, t("Clip from the Library"), sel!(showAdd:), icon);
+                item.setSubmenu(Some(&clips));
+            }
+            self.menu_item(&menu, t("Clip from This Mac…"), sel!(addVideo:), "folder");
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            self.menu_item(&menu, t("Text"), sel!(addText:), "textformat");
+            self.menu_item(&menu, t("Music or Sound…"), sel!(addSound:), "music.note");
+            let at = NSPoint::new(0.0, button.bounds().size.height + 6.0);
+            menu.popUpMenuPositioningItem_atLocation_inView(None, at, Some(button));
+        }
+
+        #[unsafe(method(addRecording:))]
+        fn add_recording(&self, item: &NSMenuItem) {
+            let path = item.representedObject();
+            if let Some(path) = path.and_then(|path| path.downcast::<NSString>().ok()) {
+                self.add_clip(Path::new(&path.to_string()));
+            }
+        }
+
+        #[unsafe(method(addVideo:))]
+        fn add_video(&self, _: Option<&AnyObject>) {
+            for file in self.choose_files(t("Choose videos to add at the end.")) {
+                self.add_clip(&file);
+            }
+        }
+
+        #[unsafe(method(addSound:))]
+        fn add_sound(&self, _: Option<&AnyObject>) {
+            for file in self.choose_files(t("Choose music or other sounds.")) {
+                self.add_sound_file(file);
+            }
+        }
+
+        #[unsafe(method(addText:))]
+        fn add_text(&self, _: Option<&AnyObject>) {
+            let now = self.cuts().to_recording(self.time());
+            let end = self.cuts().source_of(now).1;
+            self.add_note(Note {
+                start: now.min(end - 0.5),
+                end: end.min(now + NEW_NOTE),
+                text: t("Your text").into(),
+                place: [0.5, 0.2],
+                size: 2.0,
+                color: [1.0; 3],
+                style: CaptionStyle::Minimal,
+            });
+            // The user wants to write something else right away.
+            if let Some(views) = self.ivars().views.get() {
+                views.window.makeFirstResponder(Some(&views.panels.note));
+            }
+        }
+
+        #[unsafe(method(changeNote:))]
+        fn change_note(&self, _: Option<&AnyObject>) {
+            // The text itself was taken over while it was typed. The shortcuts work again.
+            if let Some(views) = self.ivars().views.get() {
+                views.window.makeFirstResponder(None);
+            }
+        }
+
+        #[unsafe(method(zoomTimeline:))]
+        fn zoom_timeline(&self, slider: &NSSlider) {
+            if let Some(views) = self.ivars().views.get() {
+                views.tracks.set_zoom_part(self, slider.doubleValue());
             }
         }
 
@@ -365,10 +536,16 @@ define_class!(
                 Selection::Part(number) => {
                     let mut cuts = self.cuts();
                     if !cuts.remove(number) {
-                        return self.say("Split the video first. The last part always stays.");
+                        return self.say(t("Split the video first. The last clip always stays."));
                     }
                     self.set_cuts(&cuts);
                 }
+                Selection::Note(number) => self.change(|scene| {
+                    scene.notes.remove(number);
+                }),
+                Selection::Sound(number) => self.change(|scene| {
+                    scene.sounds.remove(number);
+                }),
                 Selection::Nothing => return,
             }
             self.select(Selection::Nothing);
@@ -376,9 +553,16 @@ define_class!(
 
         #[unsafe(method(suggestZooms:))]
         fn suggest(&self, _: Option<&AnyObject>) {
-            let zooms = automatic_zooms(&self.ivars().video, self.recorded());
+            let zooms = {
+                let preview = self.ivars().preview.borrow();
+                let sources = preview.reel().sources().iter();
+                let zooms = sources.flat_map(|source| {
+                    automatic_zooms(&source.path, source.length, source.start)
+                });
+                zooms.collect::<Vec<_>>()
+            };
             if zooms.is_empty() {
-                return self.say("There are no clicks in this recording to zoom to.");
+                return self.say(t("There are no clicks in this recording to zoom to."));
             }
             self.set_zooms(zooms);
             self.select(Selection::Nothing);
@@ -389,7 +573,7 @@ define_class!(
         fn keep_look(&self, _: Option<&AnyObject>) {
             let result = look::keep(&self.ivars().scene.borrow());
             self.say(&match result {
-                Ok(()) => "New recordings will look like this one.".into(),
+                Ok(()) => t("New recordings will look like this one.").into(),
                 Err(error) => sentence(&error.to_string()),
             });
         }
@@ -409,9 +593,9 @@ define_class!(
         fn show_looks(&self, button: &NSButton) {
             let menu = NSMenu::new(self.mtm());
             for (title, action) in [
-                ("Use This Look for New Recordings", sel!(keepLook:)),
-                ("Apply My Saved Look", sel!(applyLook:)),
-                ("Back to the Standard Look", sel!(resetLook:)),
+                (t("Use This Look for New Recordings"), sel!(keepLook:)),
+                (t("Apply My Saved Look"), sel!(applyLook:)),
+                (t("Back to the Standard Look"), sel!(resetLook:)),
             ] {
                 // SAFETY: `self` implements all of these, and lives as long as the app.
                 unsafe {
@@ -493,7 +677,7 @@ define_class!(
             if self.ivars().is_listening.replace(true) {
                 return;
             }
-            self.say("Listening…");
+            self.say(t("Listening…"));
             self.show_values();
             let video = self.ivars().video.clone();
             std::thread::spawn(move || {
@@ -502,10 +686,11 @@ define_class!(
                     studio.ivars().is_listening.set(false);
                     match result {
                         Ok(captions) if captions.is_empty() => {
-                            studio.say("Nobody speaks in this recording.");
+                            studio.say(t("Nobody speaks in this recording."));
                         }
                         Ok(captions) => {
-                            studio.say(&format!("Added {} captions.", captions.len()));
+                            let count = captions.len().to_string();
+                            studio.say(&fill(t("Added {} captions."), &[&count]));
                             studio.change(|scene| {
                                 scene.captions = captions;
                                 scene.caption_look.are_shown = true;
@@ -550,8 +735,8 @@ define_class!(
             panel.setCanChooseFiles(false);
             panel.setCanChooseDirectories(true);
             panel.setCanCreateDirectories(true);
-            panel.setMessage(Some(ns_string!("Choose where exports are saved.")));
-            panel.setPrompt(Some(ns_string!("Choose")));
+            panel.setMessage(Some(&NSString::from_str(t("Choose where exports are saved."))));
+            panel.setPrompt(Some(&NSString::from_str(t("Choose"))));
             panel.setDirectoryURL(NSURL::from_directory_path(export::folder(&self.ivars().video)).as_deref());
             if panel.runModal() == NSModalResponseOK
                 && let Some(folder) = panel.URL().and_then(|url| url.to_file_path())
@@ -598,15 +783,22 @@ pub fn on_main(action: impl FnOnce(&Studio) + Send + 'static) {
     });
 }
 
-fn automatic_zooms(video: &Path, length: f64) -> Vec<Zoom> {
+/// Zooms to the clicks in a video that starts at `start` on the reel.
+fn automatic_zooms(video: &Path, length: f64, start: f64) -> Vec<Zoom> {
     // Without a pointer log there is nothing to zoom to, which is fine.
-    Log::read(video).map_or_else(|_| Vec::new(), |log| suggest_zooms(&log, length))
+    let zooms = Log::read(video).map_or_else(|_| Vec::new(), |log| suggest_zooms(&log, length));
+    let zooms = zooms.into_iter().map(|zoom| Zoom {
+        start: start + zoom.start,
+        end: start + zoom.end,
+        ..zoom
+    });
+    zooms.collect()
 }
 
 impl Studio {
     /// Opens `video` with its saved look, or with automatic zooms the first time.
     pub fn open(video: &Path, mtm: MainThreadMarker) -> Result<Retained<Self>, String> {
-        let length = media::video_length(video).ok_or("this recording cannot be played")?;
+        let length = media::video_length(video).ok_or(t("this recording cannot be played"))?;
         let length = length.as_secs_f64();
         // Saved again only after a change, so a file that cannot be read is not lost by looking.
         let scene = match Scene::load(video) {
@@ -614,16 +806,19 @@ impl Studio {
             Ok(None) => {
                 let mut scene = look::kept().unwrap_or_default();
                 if look::adds_zooms() {
-                    scene.zooms = automatic_zooms(video, length);
+                    scene.zooms = automatic_zooms(video, length, 0.0);
                 }
+                look::set_movement(&mut scene);
                 scene
             }
-            Err(error) => return Err(format!("the saved changes cannot be read: {error}")),
+            Err(error) => {
+                let reason = error.to_string();
+                return Err(fill(t("the saved changes cannot be read: {}"), &[&reason]));
+            }
         };
-        let preview = Preview::open(video, scene.clone(), length, mtm)?;
+        let preview = Preview::open(video, scene.clone(), mtm)?;
         let this = Self::alloc(mtm).set_ivars(Ivars {
             video: video.into(),
-            length,
             scene: RefCell::new(scene),
             history: RefCell::default(),
             preview: RefCell::new(preview),
@@ -650,9 +845,20 @@ impl Studio {
         self.ivars().preview.borrow().length()
     }
 
-    /// Seconds of the recording.
-    pub fn recorded(&self) -> f64 {
-        self.ivars().length
+    pub fn scene(&self) -> Scene {
+        self.ivars().scene.borrow().clone()
+    }
+
+    /// The video on the reel that holds a moment: its number, its start and its length.
+    pub fn source_at(&self, moment: f64) -> (usize, f64, f64) {
+        let preview = self.ivars().preview.borrow();
+        let reel = preview.reel();
+        let source = reel.at(moment);
+        let number = reel
+            .sources()
+            .iter()
+            .position(|other| other.start == source.start);
+        (number.unwrap_or_default(), source.start, source.length)
     }
 
     pub fn cuts(&self) -> Cuts {
@@ -684,14 +890,169 @@ impl Studio {
         self.ivars().scene.borrow().zooms.clone()
     }
 
+    /// Nothing if what was selected is gone.
     pub fn selection(&self) -> Selection {
-        self.ivars().selection.get()
+        let selection = self.ivars().selection.get();
+        let scene = self.ivars().scene.borrow();
+        let is_there = match selection {
+            Selection::Nothing => true,
+            Selection::Zoom(i) => i < scene.zooms.len(),
+            Selection::Part(i) => i < scene.parts.len().max(1),
+            Selection::Note(i) => i < scene.notes.len(),
+            Selection::Sound(i) => i < scene.sounds.len(),
+        };
+        if is_there {
+            selection
+        } else {
+            Selection::Nothing
+        }
     }
 
-    fn selected_zoom(&self) -> Option<usize> {
-        match self.selection() {
-            Selection::Zoom(number) if number < self.zooms().len() => Some(number),
-            _ => None,
+    /// Whether the keyboard writes into a text field.
+    fn is_typing(&self) -> bool {
+        let views = self.ivars().views.get();
+        let first = views.and_then(|views| views.window.firstResponder());
+        first.is_some_and(|first| first.downcast_ref::<NSTextView>().is_some())
+    }
+
+    fn trim_here(&self, is_start: bool) {
+        let mut cuts = self.cuts();
+        let (number, moment) = cuts.at(self.time());
+        cuts.trim(number, is_start, moment);
+        self.set_cuts(&cuts);
+        // The red line stays at the same picture.
+        let to = if is_start {
+            cuts.start(number)
+        } else {
+            cuts.start(number) + cuts.parts()[number].length() - 0.01
+        };
+        self.go_to(to);
+    }
+
+    fn menu_item(
+        &self,
+        menu: &NSMenu,
+        title: &str,
+        action: Sel,
+        icon: &str,
+    ) -> Retained<NSMenuItem> {
+        // SAFETY: `self` implements every action used here, and lives as long as the app.
+        unsafe {
+            let title = NSString::from_str(title);
+            let item =
+                menu.addItemWithTitle_action_keyEquivalent(&title, Some(action), ns_string!(""));
+            item.setTarget(Some(self));
+            item.setImage(Some(&small_symbol(icon)));
+            item
+        }
+    }
+
+    fn choose_files(&self, message: &str) -> Vec<PathBuf> {
+        let panel = NSOpenPanel::openPanel(self.mtm());
+        panel.setAllowsMultipleSelection(true);
+        panel.setMessage(Some(&NSString::from_str(message)));
+        panel.setPrompt(Some(&NSString::from_str(t("Add"))));
+        if panel.runModal() != NSModalResponseOK {
+            return Vec::new();
+        }
+        let urls = panel.URLs();
+        urls.iter().filter_map(|url| url.to_file_path()).collect()
+    }
+
+    /// Adds a whole video after the last clip.
+    fn add_clip(&self, video: &Path) {
+        let name = video.file_name().unwrap_or_default().to_string_lossy();
+        let Some(length) = media::video_length(video) else {
+            return self.say(&fill(t("{} is not a video that can be played."), &[&name]));
+        };
+        let length = length.as_secs_f64();
+        let mut scene = self.scene();
+        // The same video is on the reel only once, however many clips show it.
+        let known = scene.extras.iter().position(|extra| extra.path == video);
+        let number = known.unwrap_or(scene.extras.len());
+        let mut lengths = self.ivars().preview.borrow().reel().lengths();
+        if known.is_none() {
+            let start = lengths.iter().sum();
+            lengths.push(length);
+            scene.extras.push(Extra {
+                path: video.into(),
+                length,
+            });
+            if look::adds_zooms() {
+                scene.zooms.extend(automatic_zooms(video, length, start));
+            }
+        }
+        let mut cuts = Cuts::new(self.cuts().parts(), &lengths);
+        // The recording itself is the first one.
+        let part = cuts.insert(number + 1, cuts.length());
+        scene.parts = cuts.parts().to_vec();
+        self.change(|old| *old = scene);
+        self.load_pictures();
+        self.select(Selection::Part(part));
+        self.go_to(cuts.start(part));
+    }
+
+    fn add_sound_file(&self, path: PathBuf) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let Some(whole) = mix::sound_length(&path) else {
+            return self.say(&fill(t("{} has no sound that can be played."), &[&name]));
+        };
+        // At the end there would be no room for it.
+        let now = self.time();
+        let start = if now < self.length() - 1.0 { now } else { 0.0 };
+        let sound = Sound {
+            path,
+            start,
+            length: whole.min(self.length() - start),
+            offset: 0.0,
+            whole,
+            volume: NEW_VOLUME,
+        };
+        self.change(|scene| scene.sounds.push(sound));
+        self.load_waves();
+        self.select(Selection::Sound(self.scene().sounds.len() - 1));
+    }
+
+    fn add_note(&self, note: Note) {
+        // At its very start it is still fading in, and could not be seen.
+        let visible = self.cuts().to_video(note.start + 0.2);
+        self.change(|scene| scene.notes.push(note));
+        self.select(Selection::Note(self.scene().notes.len() - 1));
+        self.go_to(visible);
+    }
+
+    /// The text under the pointer on the video, and how far its middle is from there. It is also
+    /// selected.
+    pub fn grab_note(&self, point: NSPoint) -> Option<(usize, [f32; 2])> {
+        let at = self.on_video(point);
+        let number = self.ivars().preview.borrow().note_at(at)?;
+        let place = self.scene().notes[number].place;
+        self.select(Selection::Note(number));
+        Some((number, [place[0] - at[0], place[1] - at[1]]))
+    }
+
+    pub fn move_note(&self, number: usize, point: NSPoint, offset: [f32; 2]) {
+        let at = self.on_video(point);
+        self.change(|scene| {
+            if let Some(note) = scene.notes.get_mut(number) {
+                note.place = [0, 1].map(|i| (at[i] + offset[i]).clamp(0.0, 1.0));
+            }
+        });
+    }
+
+    /// A point of the stage as a part of the video, from 0 to 1.
+    fn on_video(&self, point: NSPoint) -> [f32; 2] {
+        let video = self.ivars().preview.borrow().layer.frame();
+        [
+            ((point.x - video.origin.x) / video.size.width) as f32,
+            ((point.y - video.origin.y) / video.size.height) as f32,
+        ]
+    }
+
+    /// The timeline was zoomed by a gesture, so the slider has to follow.
+    pub fn timeline_zoomed(&self) {
+        if let Some(views) = self.ivars().views.get() {
+            views.scale.setDoubleValue(views.tracks.zoom_part(self));
         }
     }
 
@@ -709,8 +1070,20 @@ impl Studio {
         self.change(|scene| scene.zooms = zooms);
     }
 
+    /// The same for what is selected. If that is the only clip, it may not be listed yet.
+    fn change_selected(&self, change: impl FnOnce(&mut Scene)) {
+        let parts: Vec<Part> = self.cuts().parts().to_vec();
+        let is_clip = matches!(self.selection(), Selection::Part(_));
+        self.change(|scene| {
+            if is_clip {
+                scene.parts = parts;
+            }
+            change(scene);
+        });
+    }
+
     /// Every change of the look goes through here, so that it can be seen, undone and saved.
-    fn change(&self, change: impl FnOnce(&mut Scene)) {
+    pub fn change(&self, change: impl FnOnce(&mut Scene)) {
         let ivars = self.ivars();
         let old = ivars.scene.borrow().clone();
         change(&mut ivars.scene.borrow_mut());
@@ -797,9 +1170,11 @@ impl Studio {
         let result = ivars.scene.borrow().save(&ivars.video);
         match result {
             Ok(()) => ivars.is_saved.set(true),
-            Err(error) => self.say(&sentence(&format!(
-                "the changes could not be saved: {error}"
-            ))),
+            Err(error) => {
+                let reason = error.to_string();
+                let text = fill(t("the changes could not be saved: {}"), &[&reason]);
+                self.say(&sentence(&text));
+            }
         }
     }
 
@@ -836,8 +1211,8 @@ impl Studio {
             let part = views.crop.part();
             views.crop.place(NSRect::new(origin, size), part);
         }
-        views.tracks.show_time(preview.time(), preview.length());
         drop(preview);
+        views.tracks.show_changes(self);
         self.wake();
     }
 
@@ -855,8 +1230,8 @@ impl Studio {
             return;
         };
         let time = self.time();
-        views.tracks.show_time(time, self.length());
         let is_playing = self.ivars().preview.borrow().is_playing();
+        views.tracks.show_time(self, time, is_playing);
         let shown = ((time * 10.0) as u64, is_playing);
         let old = self.ivars().shown.replace(Some(shown));
         if old == Some(shown) {
@@ -868,9 +1243,9 @@ impl Studio {
             return;
         }
         let (icon, name) = if is_playing {
-            ("pause.fill", "Pause")
+            ("pause.fill", t("Pause"))
         } else {
-            ("play.fill", "Play")
+            ("play.fill", t("Play"))
         };
         views.play.setImage(Some(&icon_symbol(icon, name)));
         views
@@ -905,12 +1280,26 @@ impl Studio {
         let Some(views) = ivars.views.get() else {
             return;
         };
-        let zoom = self.selected_zoom();
+        let selection = self.selection();
         let scene = ivars.scene.borrow();
-        views.panels.show(&scene, zoom);
-        let page = zoom.map_or(ivars.tab.get(), |_| panels::ZOOM_PAGE);
+        views.panels.show(&scene, selection);
+        let page = match selection {
+            Selection::Nothing => ivars.tab.get(),
+            Selection::Zoom(_) => panels::ZOOM_PAGE,
+            Selection::Part(_) => panels::CLIP_PAGE,
+            Selection::Sound(_) => panels::SOUND_PAGE,
+            Selection::Note(_) => panels::NOTE_PAGE,
+        };
         for (i, panel) in views.panels.pages.iter().enumerate() {
-            panel.setHidden(i != page);
+            // SAFETY: a plain property read.
+            let is_shown = unsafe { panel.superview() }.is_some();
+            // The others are taken out, so that they need neither layout nor pictures.
+            if i != page {
+                panel.removeFromSuperview();
+            } else if !is_shown {
+                pin(panel, &views.side, [4.0, 0.0, 4.0, 0.0]);
+                views.panels.draw_samples(page, &scene);
+            }
         }
         views
             .rail
@@ -923,19 +1312,17 @@ impl Studio {
         let is_cropping = ivars.is_cropping.get();
         views.crop.setHidden(!is_cropping);
         views.whole.setHidden(!is_cropping);
-        let title = if is_cropping { "Done" } else { "Crop" };
+        let title = if is_cropping { t("Done") } else { t("Crop") };
         views.crop_button.setTitle(&NSString::from_str(title));
 
-        views
-            .remove
-            .setEnabled(self.selection() != Selection::Nothing);
+        views.remove.setEnabled(selection != Selection::Nothing);
         let history = ivars.history.borrow();
         views.undo.setEnabled(!history.undo.is_empty());
         views.redo.setEnabled(!history.redo.is_empty());
         let title = match (ivars.is_listening.get(), scene.captions.is_empty()) {
-            (true, _) => "Listening…",
-            (false, true) => "Make Captions",
-            (false, false) => "Make Captions Again",
+            (true, _) => t("Listening…"),
+            (false, true) => t("Make Captions"),
+            (false, false) => t("Make Captions Again"),
         };
         views
             .panels
@@ -949,7 +1336,13 @@ impl Studio {
             .length
             .setStringValue(&NSString::from_str(&exact(self.length())));
         views.tracks.setNeedsDisplay(true);
+        let has_new_rows = views.tracks.fit(&scene);
         drop(scene);
+        if has_new_rows {
+            // The video gets the room that is left.
+            views.window.layoutIfNeeded();
+            self.fit();
+        }
         self.show_caption();
     }
 
@@ -970,10 +1363,10 @@ impl Studio {
             return true;
         }
         let alert = NSAlert::new(self.mtm());
-        alert.setMessageText(ns_string!("The export is not finished"));
-        alert.setInformativeText(ns_string!("Closing the editor stops it."));
-        alert.addButtonWithTitle(ns_string!("Keep Exporting"));
-        alert.addButtonWithTitle(ns_string!("Stop and Close"));
+        alert.setMessageText(&NSString::from_str(t("The export is not finished")));
+        alert.setInformativeText(&NSString::from_str(t("Closing the editor stops it.")));
+        alert.addButtonWithTitle(&NSString::from_str(t("Keep Exporting")));
+        alert.addButtonWithTitle(&NSString::from_str(t("Stop and Close")));
         alert.runModal() == NSAlertSecondButtonReturn
     }
 
@@ -1010,7 +1403,7 @@ impl Studio {
 
     fn start_export(&self, to: PathBuf, options: ExportSettings) {
         self.ivars().preview.borrow_mut().pause();
-        self.say("Exporting…");
+        self.say(t("Exporting…"));
         let stop = Arc::new(AtomicBool::new(false));
         *self.ivars().export.borrow_mut() = Some(stop.clone());
         self.show_progress(0.0);
@@ -1054,12 +1447,12 @@ impl Studio {
         match result {
             Ok(Outcome::Finished) => {
                 let name = file.file_name().unwrap_or_default().to_string_lossy();
-                self.say(&format!("Saved {name}"));
+                self.say(&fill(t("Saved {}"), &[&name]));
                 *self.ivars().exported.borrow_mut() = Some(file);
                 self.show_export();
             }
-            Ok(Outcome::Cancelled) => self.say("The export was stopped."),
-            Err(reason) => self.say(&sentence(&format!("the export failed: {reason}"))),
+            Ok(Outcome::Cancelled) => self.say(t("The export was stopped.")),
+            Err(reason) => self.say(&sentence(&fill(t("the export failed: {}"), &[&reason]))),
         }
     }
 
@@ -1076,7 +1469,9 @@ impl Studio {
         unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
         let _ = self.ivars().link.set(link);
         let app = NSApplication::sharedApplication(self.mtm());
-        app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+        if !crate::app::setting(NOT_IN_DOCK) {
+            app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+        }
         views.window.makeKeyAndOrderFront(None);
         // The user has just stopped a recording or clicked on one, maybe while another app was in
         // front. macOS would leave that one there if it is only asked politely.
@@ -1092,72 +1487,121 @@ impl Studio {
         self.show_time();
         // The window is on screen now. Samples and pictures follow.
         on_main(|studio| {
-            studio.panels(|panels| panels.fill(&studio.ivars().scene.borrow()));
+            studio.panels(|panels| panels.fill_pictures(Samples::new().as_ref()));
             studio.show_values();
             studio.load_pictures();
+            studio.load_waves();
         });
     }
 
-    /// Makes the small pictures of the timeline.
+    /// Makes the small pictures of the timeline for videos that have none yet.
     fn load_pictures(&self) {
-        let (video, length) = (self.ivars().video.clone(), self.recorded());
-        std::thread::spawn(move || {
-            let step = length / tracks::PICTURES as f64;
-            let moments: Vec<_> = (0..tracks::PICTURES)
-                .map(|number| (number as f64 + 0.5) * step)
-                .collect();
-            media::thumbnails(&video, 180.0, &moments, |number, picture| {
-                let picture = Made(picture);
+        let Some(views) = self.ivars().views.get() else {
+            return;
+        };
+        let sources = self.ivars().preview.borrow().reel().sources().to_vec();
+        for (source, video) in sources.into_iter().enumerate() {
+            if views.tracks.has_pictures(source) {
+                continue;
+            }
+            views.tracks.expect_pictures(source);
+            std::thread::spawn(move || {
+                let step = video.length / tracks::PICTURES as f64;
+                let moments: Vec<_> = (0..tracks::PICTURES)
+                    .map(|number| (number as f64 + 0.5) * step)
+                    .collect();
+                media::thumbnails(&video.path, 180.0, &moments, |number, picture| {
+                    let picture = Made(picture);
+                    on_main(move |studio| {
+                        let picture = NSImage::initWithCGImage_size(
+                            <NSImage as objc2::AnyThread>::alloc(),
+                            &{ picture }.0,
+                            NSSize::ZERO,
+                        );
+                        if let Some(views) = studio.ivars().views.get() {
+                            views.tracks.set_picture(source, number, picture);
+                        }
+                    });
+                    true
+                });
+            });
+        }
+    }
+
+    /// The same for the bars of added sounds.
+    fn load_waves(&self) {
+        let Some(views) = self.ivars().views.get() else {
+            return;
+        };
+        for sound in self.scene().sounds {
+            if views.tracks.has_wave(&sound.path) {
+                continue;
+            }
+            views.tracks.set_wave(sound.path.clone(), Vec::new());
+            std::thread::spawn(move || {
+                let wave = mix::loudness(&sound.path, WAVE);
                 on_main(move |studio| {
-                    let picture = NSImage::initWithCGImage_size(
-                        <NSImage as objc2::AnyThread>::alloc(),
-                        &{ picture }.0,
-                        NSSize::ZERO,
-                    );
                     if let Some(views) = studio.ivars().views.get() {
-                        views.tracks.set_picture(number, picture);
+                        views.tracks.set_wave(sound.path, wave);
                     }
                 });
-                true
             });
-        });
+        }
     }
 
     fn add_menu(&self) {
         let mtm = self.mtm();
         let bar = NSMenu::new(mtm);
         let command = NSEventModifierFlags::Command;
-        let none = NSEventModifierFlags(0);
-        for (title, items) in [
+        let fixed = |title, action, key: &str, modifiers| (title, action, key.into(), modifiers);
+        let own = |title, action, shortcut| {
+            let keys = shortcuts::keys(shortcut);
+            (title, action, keys.key, keys.modifiers)
+        };
+        let shift = NSEventModifierFlags::Shift;
+        let menus: [(&str, Vec<Shortcut>); 3] = [
             (
                 "Frame Recorder",
-                &[
-                    ("Close", sel!(performClose:), "w", command),
-                    ("Quit", sel!(terminate:), "q", command),
-                ][..],
-            ),
-            (
-                "Edit",
-                &[
-                    ("Undo", sel!(undoChange:), "z", command),
-                    ("Redo", sel!(redoChange:), "Z", command),
-                    ("Add Zoom", sel!(addZoom:), "z", none),
-                    ("Split", sel!(splitVideo:), "b", command),
-                    ("Remove", sel!(removeSelected:), "\u{8}", none),
-                    ("Cut", sel!(cut:), "x", command),
-                    ("Copy", sel!(copy:), "c", command),
-                    ("Paste", sel!(paste:), "v", command),
-                    ("Select All", sel!(selectAll:), "a", command),
+                vec![
+                    fixed(t("Close"), sel!(performClose:), "w", command),
+                    fixed(t("Quit"), sel!(terminate:), "q", command),
                 ],
             ),
             (
-                "Video",
-                &[
-                    ("Play or Pause", sel!(togglePlay:), " ", none),
-                    ("Export…", sel!(exportVideo:), "e", command),
+                t("Edit"),
+                vec![
+                    fixed(t("Undo"), sel!(undoChange:), "z", command),
+                    fixed(t("Redo"), sel!(redoChange:), "z", command | shift),
+                    own(t("Add zoom"), sel!(addZoom:), Action::AddZoom),
+                    own(t("Add text"), sel!(addText:), Action::AddText),
+                    own(t("Split"), sel!(splitVideo:), Action::Split),
+                    own(
+                        t("Trim start to the red line"),
+                        sel!(trimStart:),
+                        Action::TrimStart,
+                    ),
+                    own(
+                        t("Trim end to the red line"),
+                        sel!(trimEnd:),
+                        Action::TrimEnd,
+                    ),
+                    own(t("Duplicate"), sel!(duplicateSelected:), Action::Duplicate),
+                    own(t("Remove"), sel!(removeSelected:), Action::Remove),
+                    fixed(t("Cut"), sel!(cut:), "x", command),
+                    fixed(t("Copy"), sel!(copy:), "c", command),
+                    fixed(t("Paste"), sel!(paste:), "v", command),
+                    fixed(t("Select all"), sel!(selectAll:), "a", command),
                 ],
             ),
-        ] {
+            (
+                t("Video"),
+                vec![
+                    own(t("Play or pause"), sel!(togglePlay:), Action::PlayPause),
+                    fixed(t("Export…"), sel!(exportVideo:), "e", command),
+                ],
+            ),
+        ];
+        for (title, items) in menus {
             let title = NSString::from_str(title);
             let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &title);
             for (title, action, key, modifiers) in items {
@@ -1165,11 +1609,11 @@ impl Studio {
                 let item = unsafe {
                     menu.addItemWithTitle_action_keyEquivalent(
                         &NSString::from_str(title),
-                        Some(*action),
-                        &NSString::from_str(key),
+                        Some(action),
+                        &NSString::from_str(&key),
                     )
                 };
-                item.setKeyEquivalentModifierMask(*modifiers);
+                item.setKeyEquivalentModifierMask(modifiers);
             }
             let item = NSMenuItem::new(mtm);
             item.setSubmenu(Some(&menu));
@@ -1220,14 +1664,14 @@ impl Studio {
             .widthAnchor()
             .constraintEqualToConstant(160.0)
             .setActive(true);
-        let cancel = self.button("Stop", sel!(cancelExport:));
-        let reveal = self.button("Show in Finder", sel!(revealExport:));
-        let undo = self.icon("arrow.uturn.backward", "Undo", sel!(undoChange:));
-        let redo = self.icon("arrow.uturn.forward", "Redo", sel!(redoChange:));
+        let cancel = self.button(t("Stop"), sel!(cancelExport:));
+        let reveal = self.button(t("Show in Finder"), sel!(revealExport:));
+        let undo = self.icon("arrow.uturn.backward", t("Undo"), sel!(undoChange:));
+        let redo = self.icon("arrow.uturn.forward", t("Redo"), sel!(redoChange:));
         let size = NSSize::new(96.0, 32.0);
-        let export = text_button("Export", size, self, sel!(exportVideo:), mtm);
+        let export = text_button(t("Export"), size, self, sel!(exportVideo:), mtm);
         color_view(&export, &accent(), 8.0);
-        export.setContentTintColor(Some(&grey(1.0)));
+        export.setContentTintColor(Some(&white()));
         let row = stack(
             &[
                 &name, &message, &progress, &cancel, &reveal, &undo, &redo, &export,
@@ -1259,38 +1703,35 @@ impl Studio {
             .iter()
             .enumerate()
             .map(|(i, (icon, name))| {
-                let button = self.icon(icon, name, sel!(chooseTab:));
+                let button = self.icon(icon, t(name), sel!(chooseTab:));
                 button.setTag(i as isize);
                 button
             })
             .collect();
-        let looks = self.icon("bookmark", "Looks", sel!(showLooks:));
+        let looks = self.icon("bookmark", t("Looks"), sel!(showLooks:));
         let space = spacer(mtm);
         let mut icons = tabs;
         icons.push(looks);
         let rail = Rail::new(icons, panels::TABS.len(), &space, mtm);
         let side = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
         color_view(&side, &grey(0.1), 16.0);
-        for page in &panels.pages {
-            pin(page, &side, [4.0, 0.0, 4.0, 0.0]);
-        }
 
         // Above the video.
         let shape =
             NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), NSRect::ZERO, false);
         for (name, _) in SHAPES {
-            shape.addItemWithTitle(&NSString::from_str(name));
+            shape.addItemWithTitle(&NSString::from_str(t(name)));
         }
         shape.setBordered(false);
-        shape.setToolTip(Some(ns_string!("Shape of the video")));
+        shape.setToolTip(Some(&NSString::from_str(t("Shape of the video"))));
         // SAFETY: `self` implements the action, and lives as long as the app.
         unsafe {
             shape.setTarget(Some(self));
             shape.setAction(Some(sel!(chooseShape:)));
         }
-        let shape_name = label("Shape:", 12.0, false, 0.7, mtm);
-        let crop_button = self.button("Crop", sel!(toggleCrop:));
-        let whole = self.button("Whole Picture", sel!(cropNothing:));
+        let shape_name = label(t("Shape:"), 12.0, false, 0.7, mtm);
+        let crop_button = self.button(t("Crop"), sel!(toggleCrop:));
+        let whole = self.button(t("Whole Picture"), sel!(cropNothing:));
         let above = stack(
             &[&shape_name, &shape, &crop_button, &whole],
             true,
@@ -1298,7 +1739,7 @@ impl Studio {
             mtm,
         );
 
-        let stage = Page::new(mtm);
+        let stage = Stage::new(mtm);
         color_view(&stage, &grey(0.03), 0.0);
         if let Some(layer) = stage.layer() {
             layer.addSublayer(&self.ivars().preview.borrow().layer);
@@ -1308,11 +1749,29 @@ impl Studio {
         stage.addSubview(&crop);
 
         // Below the video.
-        let zoom = self.icon("plus.magnifyingglass", "Add a zoom", sel!(addZoom:));
-        let split = self.icon("scissors", "Split here", sel!(splitVideo:));
-        let wand = self.icon("wand.and.stars", "Zoom to all clicks", sel!(suggestZooms:));
-        let captions = self.button("Make Captions", sel!(makeCaptions:));
-        let left = stack(&[&zoom, &split, &wand, &captions], true, 6.0, mtm);
+        let zoom = self.icon("plus.magnifyingglass", t("Add a zoom"), sel!(addZoom:));
+        let split = self.icon("scissors", t("Split here"), sel!(splitVideo:));
+        let wand = self.icon(
+            "wand.and.stars",
+            t("Zoom to all clicks"),
+            sel!(suggestZooms:),
+        );
+        let captions = self.button(t("Make Captions"), sel!(makeCaptions:));
+        let name = NSString::from_str(t("Add"));
+        // With room for the icon.
+        let width = NSAttributedString::from_nsstring(&name).size().width + 50.0;
+        let add = text_button(
+            t("Add"),
+            NSSize::new(width, 32.0),
+            self,
+            sel!(showAdd:),
+            mtm,
+        );
+        add.setImage(Some(&icon_symbol("plus", "")));
+        add.setImagePosition(NSCellImagePosition::ImageLeading);
+        add.setImageHugsTitle(true);
+        add.setContentTintColor(Some(&grey(1.0)));
+        let left = stack(&[&add, &zoom, &split, &wand, &captions], true, 6.0, mtm);
         let time = label("0:00.0", 12.0, false, 0.75, mtm);
         let length = label("0:00.0", 12.0, false, 0.45, mtm);
         for text in [&time, &length] {
@@ -1322,13 +1781,24 @@ impl Studio {
                 12.0, weight,
             )));
         }
-        let first = self.icon("backward.end.fill", "Go to the start", sel!(goToStart:));
-        let last = self.icon("forward.end.fill", "Go to the end", sel!(goToEnd:));
-        let play = self.icon("play.fill", "Play", sel!(togglePlay:));
+        let first = self.icon("backward.end.fill", t("Go to the start"), sel!(goToStart:));
+        let last = self.icon("forward.end.fill", t("Go to the end"), sel!(goToEnd:));
+        let play = self.icon("play.fill", t("Play"), sel!(togglePlay:));
         color_view(&play, &grey(1.0), 16.0);
         play.setContentTintColor(Some(&grey(0.05)));
         let player = stack(&[&time, &first, &play, &last, &length], true, 12.0, mtm);
-        let remove = self.icon("trash", "Remove what is selected", sel!(removeSelected:));
+        let remove = self.icon("trash", t("Remove what is selected"), sel!(removeSelected:));
+        let scale = slider(t("Zoom the timeline"), (0.0, 1.0), 110.0, mtm);
+        scale.setToolTip(Some(&NSString::from_str(t("Zoom the timeline"))));
+        // SAFETY: `self` implements the action, and lives as long as the app.
+        unsafe {
+            scale.setTarget(Some(self));
+            scale.setAction(Some(sel!(zoomTimeline:)));
+            panels
+                .note
+                .setDelegate(Some(ProtocolObject::from_ref(self)));
+        }
+        let end_row = stack(&[&scale, &remove], true, 12.0, mtm);
 
         let tracks = Tracks::new(mtm);
         color_view(&tracks, &grey(0.07), 12.0);
@@ -1336,7 +1806,7 @@ impl Studio {
         let all = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::ZERO, SIZE));
         color_view(&all, &grey(0.03), 0.0);
         let parts: [&NSView; 9] = [
-            &head.row, &rail, &side, &above, &stage, &left, &player, &remove, &tracks,
+            &head.row, &rail, &side, &above, &stage, &left, &player, &end_row, &tracks,
         ];
         for part in parts {
             part.setTranslatesAutoresizingMaskIntoConstraints(false);
@@ -1364,9 +1834,6 @@ impl Studio {
             tracks
                 .bottomAnchor()
                 .constraintEqualToAnchor_constant(&bottom, -MARGIN),
-            tracks
-                .heightAnchor()
-                .constraintEqualToConstant(tracks::HEIGHT),
             rail.topAnchor()
                 .constraintEqualToAnchor_constant(&top, HEAD + 6.0),
             rail.leadingAnchor()
@@ -1410,30 +1877,29 @@ impl Studio {
                 .constraintEqualToAnchor(&stage.leadingAnchor()),
             left.centerYAnchor()
                 .constraintEqualToAnchor(&player.centerYAnchor()),
-            remove
+            end_row
                 .trailingAnchor()
                 .constraintEqualToAnchor(&stage.trailingAnchor()),
-            remove
+            end_row
                 .centerYAnchor()
                 .constraintEqualToAnchor(&player.centerYAnchor()),
         ];
         NSLayoutConstraint::activateConstraints(&NSArray::from_retained_slice(&constraints));
 
-        let window = crate::home::dark_window(&self.name(), &all, SIZE, MIN_SIZE, mtm);
+        let window = crate::home::plain_window(&self.name(), &all, SIZE, MIN_SIZE, mtm);
         window.setDelegate(Some(ProtocolObject::from_ref(self)));
+        tracks.fit(&self.ivars().scene.borrow());
         all.layoutSubtreeIfNeeded();
         let options = NSPopover::new(mtm);
         options.setBehavior(NSPopoverBehavior::Transient);
-        // SAFETY: a constant.
-        let dark = unsafe { NSAppearance::appearanceNamed(NSAppearanceNameDarkAqua) };
-        options.setAppearance(dark.as_deref());
         options.setContentViewController(Some(&NSViewController::new(mtm)));
         Views {
             window,
-            stage: Retained::into_super(stage),
+            stage,
             crop,
             tracks,
             panels,
+            side,
             rail,
             shape,
             crop_button,
@@ -1442,6 +1908,7 @@ impl Studio {
             time,
             length,
             remove,
+            scale,
             undo: head.undo,
             redo: head.redo,
             message: head.message,

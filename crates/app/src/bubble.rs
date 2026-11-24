@@ -5,7 +5,10 @@ use capture::Camera;
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::*;
-use objc2_foundation::{NSPoint, NSRect, NSSize, ns_string};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+
+use crate::lang::t;
+use crate::theme;
 
 const SIDE: f64 = 200.0;
 /// Distance from the corner of the screen.
@@ -27,7 +30,8 @@ impl Bubble {
             NSBackingStoreType::Buffered,
             false,
         );
-        window.setTitle(ns_string!("Camera"));
+        window.setTitle(&NSString::from_str(t("Camera")));
+        window.setAppearance(theme::dark().as_deref());
         window.setOpaque(false);
         window.setBackgroundColor(Some(&NSColor::clearColor()));
         window.setLevel(NSFloatingWindowLevel);

@@ -6,6 +6,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::reel::Reel;
 use crate::scene::Point;
 
 /// The pointer during a recording. Times are seconds in the video, in order.
@@ -16,10 +17,12 @@ pub struct Log {
     /// Presses of the left button.
     pub clicks: Vec<(f64, Point)>,
     pub shapes: Vec<(f64, String)>,
-    /// How many points the recorded area is wide. Shows how large a pointer is in it.
-    pub width: f64,
-    /// The video itself already shows the pointer, so it must not be drawn again.
-    pub is_fixed: bool,
+    /// How many points the recorded area is wide, from a time on. Shows how large a pointer is in it.
+    pub widths: Vec<(f64, f64)>,
+    /// When no pointer is drawn: the video itself already shows it, or none was recorded.
+    pub hidden: Vec<(f64, f64)>,
+    /// Where another video starts, and the picture with it.
+    pub starts: Vec<f64>,
 }
 
 #[derive(Deserialize)]
@@ -49,15 +52,18 @@ impl Log {
         let mut log = Self::default();
         let mut area = None;
         let mut position = None;
+        let mut is_fixed = false;
         for line in file.lines() {
             // The last line is incomplete after a crash.
             let Ok(line) = serde_json::from_str::<Line>(&line?) else {
                 continue;
             };
-            log.is_fixed |= line.fixed;
+            is_fixed |= line.fixed;
             if let Some([.., width, _]) = line.area {
                 area = line.area;
-                log.width = width;
+                if log.widths.last().is_none_or(|(_, last)| *last != width) {
+                    log.widths.push((line.t, width));
+                }
             }
             if let (Some(x), Some(y)) = (line.x, line.y) {
                 position = Some((x, y));
@@ -80,7 +86,57 @@ impl Log {
                 log.shapes.push((line.t, shape));
             }
         }
+        if is_fixed {
+            log.hidden.push((0.0, f64::INFINITY));
+        }
         Ok(log)
+    }
+
+    /// The pointer on the whole reel.
+    pub fn of(reel: &Reel) -> io::Result<Self> {
+        let mut all = Self::default();
+        for source in reel.sources() {
+            let mut log = Self::read(&source.path)?;
+            let (start, end) = (source.start, source.start + source.length);
+            if log.moves.is_empty() {
+                log.hidden.push((0.0, f64::INFINITY));
+                // Zooms that follow the pointer look at the middle.
+                log.moves.push((0.0, [0.5, 0.5]));
+            }
+            // The log goes on a little longer than the video.
+            let place = |t: f64| (t < source.length).then_some(start + t);
+            let points = |list: Vec<(f64, Point)>| {
+                let list = list.into_iter();
+                list.filter_map(move |(t, at)| Some((place(t)?, at)))
+            };
+            all.moves.extend(points(log.moves));
+            all.clicks.extend(points(log.clicks));
+            // Every video starts with an arrow.
+            all.shapes.push((start, "arrow".into()));
+            let shapes = log.shapes.into_iter();
+            all.shapes
+                .extend(shapes.filter_map(|(t, shape)| Some((place(t)?, shape))));
+            let widths = log.widths.into_iter();
+            all.widths
+                .extend(widths.filter_map(|(t, width)| Some((place(t)?, width))));
+            let hidden = log.hidden.into_iter();
+            all.hidden
+                .extend(hidden.map(|(from, to)| (start + from, (start + to).min(end))));
+            all.starts.push(start);
+        }
+        Ok(all)
+    }
+
+    /// How many points the recorded area is wide at `time`.
+    pub fn width(&self, time: f64) -> f64 {
+        let next = self.widths.partition_point(|(t, _)| *t <= time);
+        let width = self.widths.get(next.max(1) - 1);
+        width.map_or(1.0, |(_, width)| *width)
+    }
+
+    pub fn is_hidden(&self, time: f64) -> bool {
+        let mut hidden = self.hidden.iter();
+        hidden.any(|(from, to)| (*from..*to).contains(&time))
     }
 
     /// The shape of the pointer at `time`.

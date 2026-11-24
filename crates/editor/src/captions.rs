@@ -209,22 +209,21 @@ pub fn srt(captions: &[Caption], cuts: &Cuts) -> String {
             ms % 1000
         )
     };
-    let mut text = String::new();
-    let mut number = 0;
+    let mut lines = Vec::new();
     for caption in captions {
-        let (start, end) = (cuts.to_video(caption.start), cuts.to_video(caption.end));
-        // Cut out.
-        if end - start < 0.05 {
-            continue;
+        for (start, end) in cuts.pieces(caption.start, caption.end) {
+            // Nearly all of it was cut out.
+            if end - start >= 0.05 {
+                lines.push((start, end, &caption.text));
+            }
         }
-        number += 1;
-        let _ = write!(
-            text,
-            "{number}\n{} --> {}\n{}\n\n",
-            stamp(start),
-            stamp(end),
-            caption.text
-        );
+    }
+    // Clips may be in another order than they were recorded.
+    lines.sort_by(|(a, ..), (b, ..)| a.total_cmp(b));
+    let mut text = String::new();
+    for (i, (start, end, words)) in lines.into_iter().enumerate() {
+        let (start, end) = (stamp(start), stamp(end));
+        let _ = write!(text, "{}\n{start} --> {end}\n{words}\n\n", i + 1);
     }
     text
 }
@@ -269,12 +268,17 @@ mod tests {
             (5.0, 6.5, "Two."),
             (3700.0, 3701.0, "Three."),
         ]);
-        let keep = |start, end| crate::cuts::Part { start, end };
-        let cuts = Cuts::new(&[keep(0.0, 3.0), keep(3690.0, 3702.0)], 3702.0);
+        let keep = crate::cuts::Part::new;
+        let cuts = Cuts::new(&[keep(0.0, 3.0), keep(3690.0, 3702.0)], &[3702.0]);
         let expected = "1\n00:00:01,000 --> 00:00:02,500\nOne.\n\n\
                         2\n00:00:13,000 --> 00:00:14,000\nThree.\n\n";
         assert_eq!(srt(&captions(&said), &cuts), expected);
-        let whole = Cuts::new(&[], 3702.0);
+        // The other way around, and twice as fast.
+        let mut cuts = cuts;
+        cuts.shift(1, 0);
+        cuts.stretch(0, 6.0);
+        assert!(srt(&captions(&said), &cuts).starts_with("1\n00:00:05,000 --> 00:00:05,500"));
+        let whole = Cuts::new(&[], &[3702.0]);
         assert!(srt(&captions(&said), &whole).contains("01:01:40,000 --> 01:01:41,000"));
     }
 

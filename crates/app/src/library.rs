@@ -5,6 +5,7 @@
 //! `NAME.unfinished.json` is there and locked. One that is not locked is from a crash.
 
 use std::fs::{self, File};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -13,6 +14,8 @@ use objc2_foundation::{
     NSDate, NSDateFormatter, NSFileManager, NSString, NSURL, NSUserDefaults, ns_string,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::lang::{self, fill, t};
 
 const DETAILS: &str = "json";
 const UNFINISHED: &str = "unfinished.json";
@@ -45,7 +48,10 @@ pub fn folder() -> io::Result<PathBuf> {
     };
     let folder = PathBuf::from(chosen.to_string());
     if !folder.is_dir() {
-        let message = format!("the recordings folder {} is not there", folder.display());
+        let message = fill(
+            t("the recordings folder {} is not there"),
+            &[&folder.to_string_lossy()],
+        );
         return Err(io::Error::new(io::ErrorKind::NotFound, message));
     }
     Ok(folder)
@@ -65,27 +71,29 @@ pub fn choose_folder(folder: Option<&Path>) {
     }
 }
 
-/// `date` as text, like `2026-12-23 at 10.15.30`.
-fn format(date: &NSDate, format: &NSString) -> String {
-    let formatter = NSDateFormatter::new();
-    formatter.setDateFormat(Some(format));
-    formatter.stringFromDate(date).to_string()
-}
-
-/// Seconds since 1970 as a date for the user.
+/// Seconds since 1970 as a date for the user, in the order that is usual in their language.
 pub fn format_date(created: u64) -> String {
+    let formatter = NSDateFormatter::new();
+    formatter.setLocale(Some(&lang::locale()));
+    formatter.setLocalizedDateFormatFromTemplate(ns_string!("d MMM yyyy HH:mm"));
     let date = NSDate::dateWithTimeIntervalSince1970(created as f64);
-    format(&date, ns_string!("d MMM yyyy, HH:mm"))
+    formatter.stringFromDate(&date).to_string()
 }
 
 /// A path for a new recording, named after the current time.
 pub fn new_path() -> io::Result<PathBuf> {
-    let now = format(&NSDate::now(), ns_string!("yyyy-MM-dd 'at' HH.mm.ss"));
+    let now = NSDate::now();
+    let formatter = NSDateFormatter::new();
+    let [date, time] = [ns_string!("yyyy-MM-dd"), ns_string!("HH.mm.ss")].map(|format| {
+        formatter.setDateFormat(Some(format));
+        formatter.stringFromDate(&now).to_string()
+    });
+    let name = fill(t("Recording {} at {}"), &[&date, &time]);
     let folder = folder()?;
-    let mut path = folder.join(format!("Recording {now}.mp4"));
+    let mut path = folder.join(format!("{name}.mp4"));
     let mut copy = 2;
     while path.exists() {
-        path = folder.join(format!("Recording {now} {copy}.mp4"));
+        path = folder.join(format!("{name} {copy}.mp4"));
         copy += 1;
     }
     Ok(path)
@@ -256,6 +264,33 @@ pub fn support_folder() -> io::Result<PathBuf> {
     Ok(folder)
 }
 
+/// Where the small picture of `video` is kept. A video that has changed gets another one.
+pub fn picture_file(video: &Path) -> io::Result<PathBuf> {
+    let details = fs::metadata(video)?;
+    let mut hash = DefaultHasher::new();
+    (video, details.len(), details.modified()?).hash(&mut hash);
+    let folder = picture_folder()?;
+    fs::create_dir_all(&folder)?;
+    Ok(folder.join(format!("{:016x}.jpg", hash.finish())))
+}
+
+fn picture_folder() -> io::Result<PathBuf> {
+    let home = std::env::home_dir().ok_or_else(|| io::Error::other("no home folder"))?;
+    Ok(home.join("Library/Caches/com.subhdotsol.framerecorder/Pictures"))
+}
+
+/// Deletes the small pictures of all videos but these.
+pub fn remove_other_pictures(videos: &[PathBuf]) -> io::Result<()> {
+    let used: Vec<_> = videos.iter().filter_map(|v| picture_file(v).ok()).collect();
+    for file in fs::read_dir(picture_folder()?)? {
+        let file = file?.path();
+        if !used.contains(&file) {
+            fs::remove_file(file)?;
+        }
+    }
+    Ok(())
+}
+
 /// The user's own wallpapers, and then those of macOS that are on this Mac in full size.
 pub fn wallpapers() -> Vec<PathBuf> {
     let list = |folder: &Path| {
@@ -281,7 +316,7 @@ fn is_picture(file: &Path) -> bool {
 
 /// Copies a picture to the user's wallpapers, so that it is there even if the original goes away.
 pub fn add_wallpaper(file: &Path) -> io::Result<PathBuf> {
-    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "this is not a picture");
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, t("this is not a picture"));
     let name = file
         .file_name()
         .filter(|_| is_picture(file))
@@ -298,10 +333,10 @@ pub fn import(file: &Path) -> io::Result<()> {
     let invalid = |message: &str| io::Error::new(io::ErrorKind::InvalidInput, message);
     let extension = file.extension().unwrap_or_default().to_ascii_lowercase();
     if extension != "mp4" && extension != "mov" {
-        return Err(invalid("only MP4 and MOV videos can be imported"));
+        return Err(invalid(t("only MP4 and MOV videos can be imported")));
     }
     if capture::video_length(file).is_none() {
-        return Err(invalid("this video cannot be played"));
+        return Err(invalid(t("this video cannot be played")));
     }
     let name = file.file_stem().unwrap_or_default().to_string_lossy();
     let extension = extension.to_string_lossy();
@@ -329,10 +364,10 @@ pub fn rename(video: &Path, name: &str) -> io::Result<PathBuf> {
     let name = name.trim();
     let invalid = |message: &str| io::Error::new(io::ErrorKind::InvalidInput, message);
     if name.is_empty() || name.starts_with('.') {
-        return Err(invalid("a name cannot be empty or start with a dot"));
+        return Err(invalid(t("a name cannot be empty or start with a dot")));
     }
     if name.contains(['/', ':']) {
-        return Err(invalid("a name cannot contain / or :"));
+        return Err(invalid(t("a name cannot contain / or :")));
     }
     let old = video.file_stem().unwrap_or_default().to_string_lossy();
     if name == old {
@@ -350,7 +385,7 @@ pub fn rename(video: &Path, name: &str) -> io::Result<PathBuf> {
     if !is_same && moves.iter().any(|(_, new)| new.exists()) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            format!("there already is a recording named {name}"),
+            fill(t("there already is a recording named {}"), &[name]),
         ));
     }
     for (done, (from, to)) in moves.iter().enumerate() {

@@ -397,16 +397,21 @@ pub struct CaptionSpace {
     pub scale: f64,
 }
 
-/// Draws `words` in as many lines as they need. `spoken` is the number of the current one.
+/// Draws `words` in as many lines as they need. `spoken` is the number of the current one, `color`
+/// is for marking it, and `text` for all others if the style should not decide.
 pub fn caption(
     device: &Device,
     words: &[&str],
     spoken: Option<usize>,
     style: CaptionStyle,
     color: Color,
+    text: Option<Color>,
     space: &CaptionSpace,
 ) -> Option<(Texture, [f32; 2])> {
-    let look = Look::of(style, color);
+    let mut look = Look::of(style, color);
+    if let Some(text) = text {
+        look.text = srgb(text, 1.0);
+    }
     let size = (space.side * TEXT_SIZE * space.scale * look.size).max(4.0);
     let font = look.font(size);
     let plain = look.attributes(&font, &look.text, false);

@@ -1,7 +1,6 @@
 //! Writes a finished video file.
 
-use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::ptr::NonNull;
 use std::thread::sleep;
 use std::time::Duration;
@@ -14,22 +13,19 @@ use objc2_av_foundation::*;
 use objc2_avf_audio::{AVEncoderBitRateKey, AVFormatIDKey, AVNumberOfChannelsKey, AVSampleRateKey};
 use objc2_core_audio_types::{kAudioFormatLinearPCM, kAudioFormatMPEG4AAC};
 use objc2_core_foundation::{CFDictionary, CFRetained};
-use objc2_core_media::{
-    CMFormatDescription, CMSampleBuffer, CMSampleTimingInfo, CMTimeRange, kCMTimeInvalid,
-};
+use objc2_core_media::{CMFormatDescription, CMSampleBuffer, CMTimeRange};
 use objc2_core_video::*;
-use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
+use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, NSURL};
 
 use crate::cuts::{Cuts, Part};
 use crate::gif::{Gif, Pixels};
+use crate::mix;
+use crate::reel::Reel;
 use crate::render::{self, Drawing, Pictures, Renderer};
-use crate::scene::Scene;
+use crate::scene::{self, Scene};
 
 /// Between two checks whether the file takes more.
 const PAUSE: Duration = Duration::from_micros(500);
-
-/// The facecam of a recording, next to its video.
-pub const FACECAM: &str = "camera.mov";
 
 /// What kind of file is written.
 #[derive(Clone, Copy, Debug)]
@@ -90,13 +86,13 @@ impl Source {
         &self,
         track: &AVAssetTrack,
         format: Option<&NSDictionary<NSString, AnyObject>>,
-        part: Option<Part>,
+        range: Option<(f64, f64)>,
     ) -> Result<(Retained<AVAssetReader>, Retained<AVAssetReaderTrackOutput>), Reason> {
         // SAFETY: the settings hold the types that Core Video documents for each key.
         unsafe {
             let reader = AVAssetReader::initWithAsset_error(AVAssetReader::alloc(), &self.asset)
                 .map_err(|error| error.localizedDescription().to_string())?;
-            if let Some(Part { start, end }) = part {
+            if let Some((start, end)) = range {
                 let at = |seconds: f64| time((seconds * SECOND as f64) as i64, SECOND);
                 reader.setTimeRange(CMTimeRange {
                     start: at(start),
@@ -161,13 +157,13 @@ struct Frames {
 }
 
 impl Frames {
-    /// Only `part` of the file, which saves decoding what was cut out.
-    fn open(path: &Path, part: Part) -> Result<Self, Reason> {
+    /// Only a range of the file, which saves decoding what was cut out.
+    fn open(path: &Path, range: (f64, f64)) -> Result<Self, Reason> {
         let source = Source::open(path)?;
         // SAFETY: a constant.
         let track = source.track(unsafe { AVMediaTypeVideo }.unwrap());
         let track = track.ok_or_else(|| format!("{} has no video", path.display()))?;
-        let (reader, output) = source.read(&track, Some(&frame_format()), Some(part))?;
+        let (reader, output) = source.read(&track, Some(&frame_format()), Some(range))?;
         let mut frames = Self {
             _reader: reader,
             output,
@@ -205,63 +201,27 @@ impl Frames {
     }
 }
 
-/// The sound of the recording. All of it is copied as it is. If something is cut out, the rest has
-/// to be compressed again.
+/// The sound of the video. That of a whole recording is copied as it is. If there are other clips,
+/// speeds or sounds, all of it is mixed and compressed again.
 struct Sound {
-    source: Source,
-    track: Retained<AVAssetTrack>,
-    format: Option<Retained<NSDictionary<NSString, AnyObject>>>,
-    reading: Option<Reading>,
-    /// The parts that are still to come, with their place in the finished video.
-    parts: VecDeque<(Part, f64)>,
+    _reader: Retained<AVAssetReader>,
+    output: Retained<AVAssetReaderOutput>,
+    next: Option<Retained<CMSampleBuffer>>,
     input: Retained<AVAssetWriterInput>,
     is_finished: bool,
 }
 
-struct Reading {
-    _reader: Retained<AVAssetReader>,
-    output: Retained<AVAssetReaderTrackOutput>,
-    next: Option<Retained<CMSampleBuffer>>,
-    /// How much later than in the recording this part is. Mostly negative.
-    shift: f64,
-}
-
 impl Sound {
-    fn open(&self, part: Option<Part>, place: f64) -> Result<Reading, Reason> {
-        let (reader, output) = self
-            .source
-            .read(&self.track, self.format.as_deref(), part)?;
-        // SAFETY: a plain call on an output that is being read.
-        let next = unsafe { output.copyNextSampleBuffer() };
-        Ok(Reading {
-            _reader: reader,
-            output,
-            next,
-            shift: part.map_or(0.0, |part| place - part.start),
-        })
-    }
-
     /// Writes as much as the file takes right now.
     fn write(&mut self) -> Result<(), Reason> {
         // SAFETY: plain calls, guarded against a failed writer.
         unsafe {
             while !self.is_finished && self.input.isReadyForMoreMediaData() {
-                let reading = self.reading.as_mut();
-                let sample = reading.and_then(|r| Some((r.next.take()?, r.shift)));
-                if let Some((sample, shift)) = sample {
-                    let sample = if shift == 0.0 {
-                        sample
-                    } else {
-                        moved(&sample, shift)?
-                    };
+                if let Some(sample) = self.next.take() {
                     if !guarded(|| self.input.appendSampleBuffer(&sample))? {
                         return Err("the sound could not be written".into());
                     }
-                    if let Some(reading) = &mut self.reading {
-                        reading.next = reading.output.copyNextSampleBuffer();
-                    }
-                } else if let Some((part, place)) = self.parts.pop_front() {
-                    self.reading = Some(self.open(Some(part), place)?);
+                    self.next = self.output.copyNextSampleBuffer();
                 } else {
                     guarded(|| self.input.markAsFinished())?;
                     self.is_finished = true;
@@ -269,31 +229,6 @@ impl Sound {
             }
         }
         Ok(())
-    }
-}
-
-/// The same sound at another time.
-fn moved(sample: &CMSampleBuffer, by: f64) -> Result<Retained<CMSampleBuffer>, Reason> {
-    let mut copy = std::ptr::null_mut();
-    // SAFETY: the times are valid, and the result is ours to release.
-    unsafe {
-        let start = sample.presentation_time_stamp();
-        let start = start.add(time((by * SECOND as f64).round() as i64, SECOND));
-        let timing = CMSampleTimingInfo {
-            // For a single sample of sound.
-            duration: time(1, 48_000),
-            presentationTimeStamp: start,
-            decodeTimeStamp: kCMTimeInvalid,
-        };
-        CMSampleBuffer::create_copy_with_new_timing(
-            None,
-            sample,
-            1,
-            &timing,
-            std::ptr::NonNull::from(&mut copy),
-        );
-        let copy = std::ptr::NonNull::new(copy).ok_or("the sound could not be moved")?;
-        Ok(CFRetained::from_raw(copy).into())
     }
 }
 
@@ -333,72 +268,57 @@ fn write(
 }
 
 /// The finished video, which is drawn picture by picture.
-struct Film<'a> {
-    video: &'a Path,
-    /// Only if it is shown.
-    facecam_file: Option<PathBuf>,
-    length: f64,
+struct Film {
+    reel: Reel,
     cuts: Cuts,
+    sounds: Vec<scene::Sound>,
     renderer: Renderer,
     size: (u32, u32),
-    /// The part that is read now, and its pictures.
-    part: Part,
+    has_facecam: bool,
+    /// The clip that is read now, and its pictures.
+    part: usize,
     screen: Frames,
     facecam: Option<Frames>,
 }
 
-impl<'a> Film<'a> {
-    fn open(video: &'a Path, scene: Scene, long: Option<u32>) -> Result<Self, Reason> {
-        let length = media::video_length(video).ok_or("the recording cannot be played")?;
-        let length = length.as_secs_f64();
-        let cuts = Cuts::new(&scene.parts, length).joined();
-        let part = cuts.parts()[0];
-        let mut screen = Frames::open(video, part)?;
-        let facecam_file = video.with_extension(FACECAM);
-        let has_facecam = facecam_file.exists() && scene.facecam.is_shown;
-        let facecam_file = has_facecam.then_some(facecam_file);
-        let picture = screen
-            .at(part.start)
-            .ok_or("the recording has no pictures")?;
-        let recorded = (
-            CVPixelBufferGetWidth(picture) as u32,
-            CVPixelBufferGetHeight(picture) as u32,
-        );
-        let size = render::output_size(&scene, recorded, long);
-        let mut film = Self {
-            video,
-            facecam_file,
-            length,
+impl Film {
+    fn open(video: &Path, scene: Scene, long: Option<u32>) -> Result<Self, Reason> {
+        let reel = Reel::open(video, &scene.extras)?;
+        let cuts = Cuts::new(&scene.parts, &reel.lengths()).joined();
+        let has_facecam = scene.facecam.is_shown;
+        let (screen, facecam) = open_part(&reel, cuts.parts()[0], has_facecam)?;
+        let size = render::output_size(&scene, reel.first().size, long);
+        Ok(Self {
+            sounds: scene.sounds.clone(),
+            renderer: render::open(&reel, scene, size)?,
+            reel,
             cuts,
-            renderer: render::open(video, scene, length, size)?,
             size,
-            part,
+            has_facecam,
+            part: 0,
             screen,
-            facecam: None,
-        };
-        film.facecam = film.open_facecam();
-        Ok(film)
-    }
-
-    /// A facecam that ended early has no frames in a later part.
-    fn open_facecam(&self) -> Option<Frames> {
-        Frames::open(self.facecam_file.as_ref()?, self.part).ok()
+            facecam,
+        })
     }
 
     /// Starts to draw what is seen `time` seconds after the start.
     fn draw(&mut self, time: f64, to: &CVPixelBuffer) -> Result<Drawing, Reason> {
-        let now = self.cuts.to_recording(time);
-        if now >= self.part.end
-            && let Some(next) = self.cuts.parts().iter().find(|part| now < part.end)
-            && *next != self.part
-        {
-            self.part = *next;
-            self.screen = Frames::open(self.video, self.part)?;
-            self.facecam = self.open_facecam();
+        let (part, now) = self.cuts.at(time);
+        let source = self.reel.at(self.cuts.parts()[part].start);
+        if part != self.part {
+            self.part = part;
+            let part = self.cuts.parts()[part];
+            (self.screen, self.facecam) = open_part(&self.reel, part, self.has_facecam)?;
         }
+        let in_file = now - source.start;
         let pictures = Pictures {
-            screen: self.screen.at(now).ok_or("the recording has no pictures")?,
-            facecam: self.facecam.as_mut().and_then(|frames| frames.at(now)),
+            screen: self
+                .screen
+                .at(in_file)
+                .ok_or("the recording has no pictures")?,
+            size: source.size,
+            is_cropped: source.start == 0.0,
+            facecam: self.facecam.as_mut().and_then(|frames| frames.at(in_file)),
         };
         self.renderer.draw(now, &pictures, to)
     }
@@ -439,6 +359,19 @@ impl<'a> Film<'a> {
         previous.map_or(Ok(()), finish)?;
         Ok(Outcome::Finished)
     }
+}
+
+/// The pictures of a clip, and of its facecam. One that ended early has none in a later clip.
+fn open_part(
+    reel: &Reel,
+    part: Part,
+    has_facecam: bool,
+) -> Result<(Frames, Option<Frames>), Reason> {
+    let source = reel.at(part.start);
+    let range = (part.start - source.start, part.end - source.start);
+    let facecam = source.facecam.as_ref().filter(|_| has_facecam);
+    let facecam = facecam.and_then(|file| Frames::open(file, range).ok());
+    Ok((Frames::open(&source.path, range)?, facecam))
 }
 
 /// The kind of pictures that Metal can draw into.
@@ -482,8 +415,7 @@ fn write_mp4(
         let attributes = picture_settings(film.size);
         let pixels = AVAssetWriterInputPixelBufferAdaptor::assetWriterInputPixelBufferAdaptorWithAssetWriterInput_sourcePixelBufferAttributes(&input, Some(&attributes));
         guarded(|| writer.addInput(&input))?;
-        let is_cut = film.cuts.is_cut(film.length);
-        let sound = add_sound(film.video, &writer, is_cut.then_some(&film.cuts))?;
+        let sound = add_sound(film, &writer)?;
         media::start_writer(&writer)?;
         (writer, input, pixels, sound)
     };
@@ -580,43 +512,24 @@ fn new_picture(pool: &CVPixelBufferPool) -> Result<CFRetained<CVPixelBuffer>, Re
     }
 }
 
-/// Adds the sound of `video` to `writer`, if there is any. It is copied as it is, unless `cuts`
-/// leave something out.
-fn add_sound(
-    video: &Path,
-    writer: &AVAssetWriter,
-    cuts: Option<&Cuts>,
-) -> Result<Option<Sound>, Reason> {
-    let source = Source::open(video)?;
+/// Adds the sound of the video to `writer`, if there is any.
+fn add_sound(film: &Film, writer: &AVAssetWriter) -> Result<Option<Sound>, Reason> {
+    let is_plain = film.cuts.is_plain() && film.sounds.is_empty();
     // SAFETY: constants, with the types that AVFoundation documents for them, and plain calls that
     // are guarded against a failed writer.
     unsafe {
-        let Some(track) = source.track(AVMediaTypeAudio.unwrap()) else {
-            return Ok(None);
+        let (reader, output) = if is_plain {
+            let source = Source::open(&film.reel.first().path)?;
+            let Some(track) = source.track(AVMediaTypeAudio.unwrap()) else {
+                return Ok(None);
+            };
+            let (reader, output) = source.read(&track, None, None)?;
+            (reader, Retained::into_super(output))
+        } else {
+            let mix = AVMutableComposition::composition();
+            let volumes = mix::sounds(&mix, &film.reel, &film.cuts, &film.sounds)?;
+            read_mix(&mix, &volumes)?
         };
-        let number = NSNumber::new_u32;
-        let (pcm, aac) = (number(kAudioFormatLinearPCM), number(kAudioFormatMPEG4AAC));
-        let (rate, channels, bits) = (NSNumber::new_f64(48_000.0), number(2), number(192_000));
-        let samples = settings(&[
-            (AVFormatIDKey.unwrap(), &pcm),
-            (AVSampleRateKey.unwrap(), &rate),
-            (AVNumberOfChannelsKey.unwrap(), &channels),
-        ]);
-        let compressed = settings(&[
-            (AVFormatIDKey.unwrap(), &aac),
-            (AVSampleRateKey.unwrap(), &rate),
-            (AVNumberOfChannelsKey.unwrap(), &channels),
-            (AVEncoderBitRateKey.unwrap(), &bits),
-        ]);
-        let mut parts = VecDeque::new();
-        let mut place = 0.0;
-        for part in cuts.map_or(&[][..], Cuts::parts) {
-            parts.push_back((*part, place));
-            place += part.length();
-        }
-        let is_cut = cuts.is_some();
-        // The format of the first sample is that of the whole file.
-        let (_reader, output) = source.read(&track, is_cut.then_some(&*samples), None)?;
         let first = output.copyNextSampleBuffer();
         let format: Option<CFRetained<CMFormatDescription>> = first
             .as_ref()
@@ -624,26 +537,66 @@ fn add_sound(
         let Some(format) = format else {
             return Ok(None);
         };
+        let number = NSNumber::new_u32;
+        let compressed = settings(&[
+            (AVFormatIDKey.unwrap(), &number(kAudioFormatMPEG4AAC)),
+            (AVSampleRateKey.unwrap(), &NSNumber::new_f64(48_000.0)),
+            (AVNumberOfChannelsKey.unwrap(), &number(2)),
+            (AVEncoderBitRateKey.unwrap(), &number(192_000)),
+        ]);
         let input = guarded(|| {
             AVAssetWriterInput::assetWriterInputWithMediaType_outputSettings_sourceFormatHint(
                 AVMediaTypeAudio.unwrap(),
-                is_cut.then_some(&*compressed),
+                (!is_plain).then_some(&*compressed),
                 Some(&format),
             )
         })?;
         guarded(|| writer.addInput(&input))?;
-        let mut sound = Sound {
-            source,
-            track,
-            format: is_cut.then_some(samples),
-            reading: None,
-            parts,
+        Ok(Some(Sound {
+            _reader: reader,
+            output,
+            next: first,
             input,
             is_finished: false,
-        };
-        if !is_cut {
-            sound.reading = Some(sound.open(None, 0.0)?);
+        }))
+    }
+}
+
+/// Reads all sound of `mix` as one, uncompressed.
+fn read_mix(
+    mix: &AVMutableComposition,
+    volumes: &AVMutableAudioMix,
+) -> Result<(Retained<AVAssetReader>, Retained<AVAssetReaderOutput>), Reason> {
+    // SAFETY: constants, with the types that AVFoundation documents for them.
+    unsafe {
+        let number = NSNumber::new_u32;
+        let samples = settings(&[
+            (AVFormatIDKey.unwrap(), &number(kAudioFormatLinearPCM)),
+            (AVSampleRateKey.unwrap(), &NSNumber::new_f64(48_000.0)),
+            (AVNumberOfChannelsKey.unwrap(), &number(2)),
+        ]);
+        let reader = AVAssetReader::initWithAsset_error(AVAssetReader::alloc(), mix)
+            .map_err(|error| error.localizedDescription().to_string())?;
+        let tracks = mix.tracksWithMediaType(AVMediaTypeAudio.unwrap());
+        let tracks: Vec<Retained<AVAssetTrack>> = tracks
+            .iter()
+            .map(|track| Retained::into_super(Retained::into_super(track)))
+            .collect();
+        let output = guarded(|| {
+            AVAssetReaderAudioMixOutput::assetReaderAudioMixOutputWithAudioTracks_audioSettings(
+                &NSArray::from_retained_slice(&tracks),
+                Some(&samples),
+            )
+        })?;
+        output.setAudioMix(Some(volumes));
+        output.setAlwaysCopiesSampleData(false);
+        guarded(|| reader.addOutput(&output))?;
+        if !guarded(|| reader.startReading())? {
+            let error = reader.error();
+            return Err(error.map_or_else(media::unknown, |error| {
+                error.localizedDescription().to_string()
+            }));
         }
-        Ok(Some(sound))
+        Ok((reader, Retained::into_super(output)))
     }
 }

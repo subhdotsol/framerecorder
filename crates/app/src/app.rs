@@ -3,6 +3,7 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::mpsc::Sender;
 
 use capture::{Camera, Codec, Microphone, Permission, RecordSettings, Sense};
@@ -20,12 +21,14 @@ use crate::bubble::Bubble;
 use crate::controller::{self, Command as Order, Event, Request, State, Target, sentence};
 use crate::home::Home;
 use crate::hotkey::HotKey;
+use crate::lang::{self, fill, t};
 use crate::library;
 use crate::panel::{Panel, View, clock, symbol};
 use crate::settings::{
-    FIXED_POINTER, FORMAT, H264, HIDE_CONTROLS, HOT_KEY, NO_EDITOR, NO_LIBRARY, RATE, SYSTEM_AUDIO,
-    Settings,
+    FIXED_POINTER, FORMAT, H264, HIDE_CONTROLS, HOT_KEY, NO_EDITOR, NO_LIBRARY, NOT_IN_DOCK,
+    NOT_IN_DOCK_WHILE_RECORDING, RATE, SYSTEM_AUDIO, Settings,
 };
+use crate::shortcuts;
 
 const SCREEN_SETTINGS: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
@@ -100,9 +103,9 @@ pub fn open_settings_page(page: &str) {
 }
 
 pub struct Ivars {
-    panel: OnceCell<Panel>,
+    /// Built again for another language.
+    panel: RefCell<Option<Rc<Panel>>>,
     home: OnceCell<Retained<Home>>,
-    settings: OnceCell<Retained<Settings>>,
     hot_key: RefCell<Option<HotKey>>,
     /// The editors that are open, by their recording.
     editors: RefCell<Vec<(PathBuf, u32)>>,
@@ -169,7 +172,8 @@ define_class!(
         // Called right before a menu opens, so that it is always up to date.
         #[unsafe(method(menuNeedsUpdate:))]
         fn menu_needs_update(&self, menu: &NSMenu) {
-            let source = self.panel().source.menu();
+            let panel = self.panel();
+            let source = panel.source.menu();
             if source.is_some_and(|source| std::ptr::eq(&*source, menu)) {
                 self.fill_source_menu(menu);
             } else {
@@ -291,9 +295,7 @@ define_class!(
 
         #[unsafe(method(showSettings:))]
         fn show_settings(&self, _: Option<&AnyObject>) {
-            NSApplication::sharedApplication(self.mtm())
-                .setActivationPolicy(NSApplicationActivationPolicy::Regular);
-            self.settings().show();
+            self.home().show_settings();
         }
 
         #[unsafe(method(editLast:))]
@@ -310,8 +312,9 @@ define_class!(
             panel.setCanChooseFiles(false);
             panel.setCanChooseDirectories(true);
             panel.setCanCreateDirectories(true);
-            panel.setMessage(Some(ns_string!("Choose where new recordings are saved.")));
-            panel.setPrompt(Some(ns_string!("Choose")));
+            let message = t("Choose where new recordings are saved.");
+            panel.setMessage(Some(&NSString::from_str(message)));
+            panel.setPrompt(Some(&NSString::from_str(t("Choose"))));
             NSApplication::sharedApplication(self.mtm()).activate();
             if panel.runModal() == NSModalResponseOK
                 && let Some(folder) = panel.URL().and_then(|url| url.to_file_path())
@@ -407,7 +410,10 @@ fn target_of_tag(tag: isize) -> Target {
 }
 
 fn name_of_area(area: Area) -> String {
-    format!("Area, {} × {}", area.width, area.height)
+    fill(
+        t("Area, {} × {}"),
+        &[&area.width.to_string(), &area.height.to_string()],
+    )
 }
 
 fn display_of(screen: &NSScreen) -> Option<u32> {
@@ -446,9 +452,8 @@ impl App {
     pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let main = screens(mtm).into_iter().next();
         let app = Self::alloc(mtm).set_ivars(Ivars {
-            panel: OnceCell::new(),
+            panel: RefCell::default(),
             home: OnceCell::new(),
-            settings: OnceCell::new(),
             hot_key: RefCell::default(),
             editors: RefCell::default(),
             is_hidden_for_editor: Cell::default(),
@@ -458,7 +463,7 @@ impl App {
             state: Cell::default(),
             seconds: Cell::default(),
             has_permission: Cell::new(true),
-            target: RefCell::new(main.unwrap_or((Target::Display(0), "No display".into()))),
+            target: RefCell::new(main.unwrap_or((Target::Display(0), t("No display").into()))),
             area: Cell::default(),
             selection: RefCell::default(),
             bubble: RefCell::default(),
@@ -469,9 +474,16 @@ impl App {
         unsafe { msg_send![super(app), init] }
     }
 
-    fn panel(&self) -> &Panel {
-        let ivars = self.ivars();
-        ivars.panel.get_or_init(|| Panel::new(self, self.mtm()))
+    fn panel(&self) -> Rc<Panel> {
+        let panel = &mut *self.ivars().panel.borrow_mut();
+        let panel = panel.get_or_insert_with(|| {
+            let panel = Panel::new(self, self.mtm());
+            if let Some(menu) = panel.source.menu() {
+                menu.setDelegate(Some(ProtocolObject::from_ref(self)));
+            }
+            Rc::new(panel)
+        });
+        panel.clone()
     }
 
     /// Whether an editor for `video` is open.
@@ -502,7 +514,10 @@ impl App {
                     on_main(move |app| app.editor_closed(id));
                 });
             }
-            Err(error) => self.say(format!("The editor could not be opened: {error}."), None),
+            Err(error) => {
+                let text = t("The editor could not be opened: {}.");
+                self.say(fill(text, &[&error.to_string()]), None);
+            }
         }
     }
 
@@ -527,33 +542,71 @@ impl App {
     }
 
     pub fn settings(&self) -> &Settings {
-        let settings = &self.ivars().settings;
-        settings.get_or_init(|| Settings::new(self.mtm()))
+        self.home().settings()
+    }
+
+    pub fn windows_changed(&self) {
+        let home = self.ivars().home.get();
+        self.update_dock(home.is_some_and(|home| home.is_visible()));
     }
 
     /// Without a window, the app lives in the menu bar only.
-    pub fn windows_changed(&self) {
-        if !self.home().is_visible() && !self.settings().is_visible() {
-            NSApplication::sharedApplication(self.mtm())
-                .setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    pub fn update_dock(&self, has_window: bool) {
+        let is_recording = self.ivars().state.get() != State::Idle;
+        let is_hidden =
+            setting(NOT_IN_DOCK) || is_recording && setting(NOT_IN_DOCK_WHILE_RECORDING);
+        let policy = if has_window && !is_hidden {
+            NSApplicationActivationPolicy::Regular
+        } else {
+            NSApplicationActivationPolicy::Accessory
+        };
+        let app = NSApplication::sharedApplication(self.mtm());
+        if app.activationPolicy() != policy {
+            app.setActivationPolicy(policy);
         }
     }
 
-    /// Applies what was changed in the settings window. Says whether all of it worked.
-    pub fn settings_changed(&self) -> bool {
+    /// Applies what was changed in the settings window.
+    pub fn settings_changed(&self) {
         self.update_controls();
-        let wants_key = setting(HOT_KEY);
+        self.windows_changed();
+    }
+
+    /// Registers the shortcut that starts and stops a recording again, as it is set now. Says
+    /// whether that worked.
+    pub fn update_hot_key(&self) -> bool {
         let hot_key = &mut *self.ivars().hot_key.borrow_mut();
-        if !wants_key {
-            *hot_key = None;
-        } else if hot_key.is_none() {
-            *hot_key = HotKey::new();
-            if hot_key.is_none() {
-                set_setting(HOT_KEY, false);
-                return false;
-            }
+        // The old one goes first, because it may have the same keys.
+        *hot_key = None;
+        let is_wanted = setting(HOT_KEY);
+        if is_wanted {
+            *hot_key = HotKey::new(&shortcuts::start_stop());
         }
-        true
+        hot_key.is_some() == is_wanted
+    }
+
+    /// Until the next update, its keys reach the settings, which wait for some.
+    pub fn pause_hot_key(&self) {
+        self.ivars().hot_key.take();
+    }
+
+    /// Shows everything that is open in the language that is set now.
+    pub fn language_changed(&self) {
+        if !lang::update() {
+            return;
+        }
+        self.add_shortcuts();
+        let target = self.ivars().target.borrow().0;
+        if let Target::Area(area) = target {
+            self.choose_area(area);
+        }
+        let old = self.ivars().panel.take();
+        if let Some(old) = old {
+            self.show_target();
+            self.update_controls();
+            self.panel().replace(&old);
+        }
+        self.home().rebuild();
     }
 
     pub fn start_or_stop(&self) {
@@ -597,9 +650,17 @@ impl App {
 
     /// Asks for the permission if necessary.
     fn turn_on(&self, sense: Sense) {
-        let (name, what, settings) = match sense {
-            Sense::Microphone => (MICROPHONE, "microphone", MICROPHONE_SETTINGS),
-            Sense::Camera => (CAMERA, "camera", CAMERA_SETTINGS),
+        let (name, request, settings) = match sense {
+            Sense::Microphone => (
+                MICROPHONE,
+                t("Allow the microphone for Frame Recorder in System Settings."),
+                MICROPHONE_SETTINGS,
+            ),
+            Sense::Camera => (
+                CAMERA,
+                t("Allow the camera for Frame Recorder in System Settings."),
+                CAMERA_SETTINGS,
+            ),
         };
         match sense.permission() {
             Permission::Allowed => {
@@ -612,10 +673,7 @@ impl App {
             }
             Permission::Refused => {
                 set_setting(name, false);
-                self.say(
-                    format!("Allow the {what} for Frame Recorder in System Settings."),
-                    None,
-                );
+                self.say(request.to_string(), None);
                 open_settings_page(settings);
             }
         }
@@ -669,10 +727,6 @@ impl App {
     /// Shows the controls first. Everything else waits until they are on screen.
     fn launch(&self) {
         let panel = self.panel();
-        let delegate = ProtocolObject::from_ref(self);
-        if let Some(menu) = panel.source.menu() {
-            menu.setDelegate(Some(delegate));
-        }
         self.show_target();
         self.update();
         panel.place(self.mtm());
@@ -685,8 +739,8 @@ impl App {
             if !setting(NO_LIBRARY) {
                 app.home().show();
             }
-            if setting(HOT_KEY) {
-                app.settings_changed();
+            if !app.update_hot_key() {
+                set_setting(HOT_KEY, false);
             }
             app.send(Order::Recover);
         });
@@ -708,15 +762,15 @@ impl App {
         let bar = NSMenu::new(mtm);
         let menu = self.add_submenu(&bar, "Frame Recorder");
         for (title, action, key) in [
-            ("Settings…", sel!(showSettings:), ","),
-            ("Quit", sel!(terminate:), "q"),
-            ("Close", sel!(performClose:), "w"),
-            ("Play", sel!(playRecording:), "o"),
-            ("Move to Trash", sel!(trashRecording:), "\u{8}"),
-            ("Cut", sel!(cut:), "x"),
-            ("Copy", sel!(copy:), "c"),
-            ("Paste", sel!(paste:), "v"),
-            ("Select All", sel!(selectAll:), "a"),
+            (t("Settings…"), sel!(showSettings:), ","),
+            (t("Quit"), sel!(terminate:), "q"),
+            (t("Close"), sel!(performClose:), "w"),
+            (t("Play"), sel!(playRecording:), "o"),
+            (t("Move to Trash"), sel!(trashRecording:), "\u{8}"),
+            (t("Cut"), sel!(cut:), "x"),
+            (t("Copy"), sel!(copy:), "c"),
+            (t("Paste"), sel!(paste:), "v"),
+            (t("Select All"), sel!(selectAll:), "a"),
         ] {
             // No target: the action goes to whatever has the keyboard.
             // SAFETY: every one of these actions takes the sender.
@@ -810,6 +864,7 @@ impl App {
                 ivars.state.set(state);
                 self.update();
                 self.update_camera();
+                self.windows_changed();
             }
             Event::Elapsed(seconds) => {
                 ivars.seconds.set(seconds);
@@ -822,13 +877,15 @@ impl App {
                 match reason {
                     // Nothing to tell, so the video itself comes next.
                     None if !setting(NO_EDITOR) => self.edit_new(&file),
-                    None => self.say(format!("Saved {name}"), Some(file)),
-                    Some(problem) => self.say(format!("{problem} Saved {name}"), Some(file)),
+                    None => self.say(fill(t("Saved {}"), &[&name]), Some(file)),
+                    Some(problem) => {
+                        self.say(fill(t("{} Saved {}"), &[&problem, &name]), Some(file));
+                    }
                 }
                 self.home().refresh();
             }
             Event::Discarded => {
-                self.say("Moved the recording to the Trash.".to_string(), None);
+                self.say(t("Moved the recording to the Trash.").to_string(), None);
                 self.home().refresh();
             }
             Event::Warning(warning) => self.say(warning, None),
@@ -854,8 +911,11 @@ impl App {
 
     fn update(&self) {
         self.update_controls();
-        if let Some(settings) = self.ivars().settings.get()
-            && settings.is_visible()
+        if self
+            .ivars()
+            .home
+            .get()
+            .is_some_and(|home| home.is_visible())
         {
             // Later, because one of its own menus may be what caused this.
             on_main(|app| app.settings().refresh());
@@ -913,31 +973,31 @@ impl App {
         let state = self.ivars().state.get();
         match state {
             State::Idle => {
-                self.add_item(menu, "Start Recording", Some(sel!(toggleRecording:)));
+                self.add_item(menu, t("Start Recording"), Some(sel!(toggleRecording:)));
             }
             State::Countdown(_) => {
-                self.add_item(menu, "Cancel", Some(sel!(stopRecording:)));
+                self.add_item(menu, t("Cancel"), Some(sel!(stopRecording:)));
             }
             State::Starting | State::Saving => {
-                self.add_item(menu, "Please wait…", None);
+                self.add_item(menu, t("Please wait…"), None);
             }
             State::Recording | State::Paused => {
-                self.add_item(menu, "Stop Recording", Some(sel!(toggleRecording:)));
+                self.add_item(menu, t("Stop Recording"), Some(sel!(toggleRecording:)));
                 let title = if state == State::Paused {
-                    "Resume"
+                    t("Resume")
                 } else {
-                    "Pause"
+                    t("Pause")
                 };
                 self.add_item(menu, title, Some(sel!(togglePause:)));
-                self.add_item(menu, "Discard Recording", Some(sel!(discardRecording:)));
+                self.add_item(menu, t("Discard Recording"), Some(sel!(discardRecording:)));
             }
         }
         menu.addItem(&NSMenuItem::separatorItem(self.mtm()));
-        self.add_item(menu, "Library…", Some(sel!(showRecordings:)));
+        self.add_item(menu, t("Library…"), Some(sel!(showRecordings:)));
         let title = if self.panel().is_visible() {
-            "Hide Controls"
+            t("Hide Controls")
         } else {
-            "Show Controls"
+            t("Show Controls")
         };
         self.add_item(menu, title, Some(sel!(toggleControls:)));
         menu.addItem(&NSMenuItem::separatorItem(self.mtm()));
@@ -946,28 +1006,32 @@ impl App {
 
     /// What has no button of its own in the controls.
     fn add_options(&self, menu: &NSMenu) {
-        let folder = self.add_submenu(menu, "Recordings Folder");
-        self.add_item(&folder, "Open in Finder", Some(sel!(openFolder:)));
-        self.add_item(&folder, "Choose…", Some(sel!(chooseFolder:)));
-        self.add_item(&folder, "Use Movies Folder", Some(sel!(useDefaultFolder:)));
+        let folder = self.add_submenu(menu, t("Recordings Folder"));
+        self.add_item(&folder, t("Open in Finder"), Some(sel!(openFolder:)));
+        self.add_item(&folder, t("Choose…"), Some(sel!(chooseFolder:)));
+        self.add_item(
+            &folder,
+            t("Use Movies Folder"),
+            Some(sel!(useDefaultFolder:)),
+        );
         // Takes effect with the next recording.
         let can_change = self.ivars().state.get() == State::Idle;
         let action = can_change.then_some(sel!(toggleHiding:));
-        let hide = self.add_item(menu, "Hide Controls from Recordings", action);
+        let hide = self.add_item(menu, t("Hide Controls from Recordings"), action);
         if setting(HIDE_CONTROLS) {
             hide.setState(NSControlStateValueOn);
         }
         let action = can_change.then_some(sel!(togglePointer:));
-        let pointer = self.add_item(menu, "Pointer Fixed in the Video", action);
-        pointer.setToolTip(Some(ns_string!(
-            "Off keeps the pointer separate, so that it can be changed or hidden afterwards"
-        )));
+        let pointer = self.add_item(menu, t("Pointer Fixed in the Video"), action);
+        pointer.setToolTip(Some(&NSString::from_str(t(
+            "Off keeps the pointer separate, so that it can be changed or hidden afterwards",
+        ))));
         if setting(FIXED_POINTER) {
             pointer.setState(NSControlStateValueOn);
         }
         menu.addItem(&NSMenuItem::separatorItem(self.mtm()));
-        self.add_item(menu, "Settings…", Some(sel!(showSettings:)));
-        self.add_item(menu, "Quit Frame Recorder", Some(sel!(terminate:)));
+        self.add_item(menu, t("Settings…"), Some(sel!(showSettings:)));
+        self.add_item(menu, t("Quit Frame Recorder"), Some(sel!(terminate:)));
     }
 
     fn add_submenu(&self, menu: &NSMenu, title: &str) -> Retained<NSMenu> {
@@ -1006,9 +1070,9 @@ impl App {
             }
             item
         };
-        add("Off", turn_off, !is_on);
+        add(t("Off"), turn_off, !is_on);
         menu.addItem(&NSMenuItem::separatorItem(self.mtm()));
-        add("System Default", choose, is_on && chosen.is_none());
+        add(t("System Default"), choose, is_on && chosen.is_none());
         for (id, name) in devices {
             let item = add(&name, choose, is_on && chosen.as_ref() == Some(&id));
             // SAFETY: a string, as both actions expect.
@@ -1020,8 +1084,8 @@ impl App {
         menu.removeAllItems();
         for seconds in COUNTDOWNS {
             let title = match seconds {
-                0 => "Off".into(),
-                _ => format!("{seconds} Seconds"),
+                0 => t("Off").into(),
+                _ => fill(t("{} Seconds"), &[&seconds.to_string()]),
             };
             let item = self.add_item(menu, &title, Some(sel!(chooseCountdown:)));
             item.setTag(seconds as isize);
@@ -1040,20 +1104,20 @@ impl App {
             item.setTag(tag_of_target(target));
         };
         menu.addItem(&NSMenuItem::sectionHeaderWithTitle(
-            ns_string!("Displays"),
+            &NSString::from_str(t("Displays")),
             self.mtm(),
         ));
         for (target, name) in screens(self.mtm()) {
             add(target, &name);
         }
         menu.addItem(&NSMenuItem::sectionHeaderWithTitle(
-            ns_string!("Area"),
+            &NSString::from_str(t("Area")),
             self.mtm(),
         ));
         if let Some(area) = self.ivars().area.get() {
             add(Target::Area(area), &name_of_area(area));
         }
-        let select = self.add_item(menu, "Select Area…", None);
+        let select = self.add_item(menu, t("Select Area…"), None);
         select.setTag(SELECT_AREA);
         let own = std::process::id();
         let windows = capture::windows().unwrap_or_default();
@@ -1069,7 +1133,7 @@ impl App {
         let windows: Vec<_> = windows.iter().filter(is_useful).collect();
         if !windows.is_empty() {
             menu.addItem(&NSMenuItem::sectionHeaderWithTitle(
-                ns_string!("Windows"),
+                &NSString::from_str(t("Windows")),
                 self.mtm(),
             ));
         }
@@ -1121,7 +1185,8 @@ impl App {
 
     /// Shows the chosen source without listing the others.
     fn show_target(&self) {
-        let source = &self.panel().source;
+        let panel = self.panel();
+        let source = &panel.source;
         let (target, name) = &*self.ivars().target.borrow();
         source.removeAllItems();
         if let Some(menu) = source.menu() {
@@ -1134,7 +1199,7 @@ impl App {
             };
             item.setImage(Some(&symbol(icon, "")));
         }
-        self.panel().fit();
+        panel.fit();
     }
 
     /// macOS applies a new screen recording permission only to a new process.
@@ -1152,7 +1217,10 @@ impl App {
         };
         match started {
             Ok(_) => NSApplication::sharedApplication(self.mtm()).terminate(None),
-            Err(error) => self.say(format!("Could not open the app again: {error}."), None),
+            Err(error) => {
+                let text = t("Could not open the app again: {}.");
+                self.say(fill(text, &[&error.to_string()]), None);
+            }
         }
     }
 }

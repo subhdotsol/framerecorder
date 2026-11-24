@@ -3,11 +3,13 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
-use objc2::rc::{Allocated, Retained};
+use editor::samples;
+use objc2::rc::{Allocated, Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, Bool, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{
     AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class,
@@ -21,11 +23,16 @@ use objc2_foundation::{
     NSSet, NSSize, NSString, NSURL, ns_string,
 };
 
-use objc2_quartz_core::kCAGravityResizeAspectFill;
+use objc2_quartz_core::{CAMediaTiming, CATransition, kCAGravityResizeAspectFill};
 
 use crate::controller::sentence;
+use crate::lang::{fill, later, t};
 use crate::library::{self, Entry};
 use crate::panel::{clock, symbol};
+use crate::rail::Rail;
+use crate::settings::Settings;
+pub use crate::theme::{accent, color_view, grey};
+use crate::theme::{color_edge, white};
 
 const SIZE: NSSize = NSSize::new(1080.0, 680.0);
 const MIN_SIZE: NSSize = NSSize::new(760.0, 460.0);
@@ -41,29 +48,24 @@ const CORNER: f64 = 10.0;
 const PICTURE_SIZE: f64 = 520.0;
 const DAY: u64 = 24 * 60 * 60;
 const CARD_ID: &str = "card";
+/// Seconds in which the page changes.
+const FADE: f64 = 0.18;
+/// The pages, by their place in the sidebar.
+const HOME: usize = 0;
+const SETTINGS: usize = 2;
 
 const FILTERS: [(&str, Option<u64>); 3] = [
-    ("All", None),
-    ("Last 7 days", Some(7 * DAY)),
-    ("Last 30 days", Some(30 * DAY)),
+    (later("All"), None),
+    (later("Last 7 days"), Some(7 * DAY)),
+    (later("Last 30 days"), Some(30 * DAY)),
 ];
-const ORDERS: [&str; 5] = ["Newest", "Oldest", "Name", "Longest", "Largest"];
-
-pub fn grey(white: f64) -> Retained<NSColor> {
-    NSColor::colorWithWhite_alpha(white, 1.0)
-}
-
-pub fn accent() -> Retained<NSColor> {
-    NSColor::colorWithSRGBRed_green_blue_alpha(0.23, 0.51, 0.96, 1.0)
-}
-
-pub fn color_view(view: &NSView, color: &NSColor, radius: f64) {
-    view.setWantsLayer(true);
-    if let Some(layer) = view.layer() {
-        layer.setBackgroundColor(Some(&color.CGColor()));
-        layer.setCornerRadius(radius);
-    }
-}
+const ORDERS: [&str; 5] = [
+    later("Newest"),
+    later("Oldest"),
+    later("Name"),
+    later("Longest"),
+    later("Largest"),
+];
 
 pub fn label(
     text: &str,
@@ -118,8 +120,8 @@ pub fn pin(view: &NSView, parent: &NSView, [top, left, bottom, right]: [f64; 4])
     NSLayoutConstraint::activateConstraints(&NSArray::from_retained_slice(&constraints));
 }
 
-/// A window without a title bar, dark like the recorder's controls.
-pub fn dark_window(
+/// A window without a title bar.
+pub fn plain_window(
     title: &str,
     content: &NSView,
     size: NSSize,
@@ -143,10 +145,6 @@ pub fn dark_window(
     window.setTitle(&NSString::from_str(title));
     window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
     window.setTitlebarAppearsTransparent(true);
-    // SAFETY: a constant.
-    window.setAppearance(
-        NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref(),
-    );
     window.setBackgroundColor(Some(&grey(0.03)));
     window.setMovableByWindowBackground(true);
     window.setContentView(Some(content));
@@ -201,9 +199,10 @@ define_class!(
 
 impl Card {
     fn show_border(&self, is_selected: bool) {
-        if let Some(layer) = self.view().layer() {
-            let color = if is_selected { accent() } else { grey(0.17) };
-            layer.setBorderColor(Some(&color.CGColor()));
+        let view = self.view();
+        let color = if is_selected { accent() } else { grey(0.17) };
+        color_edge(&view, &color);
+        if let Some(layer) = view.layer() {
             layer.setBorderWidth(if is_selected { 2.0 } else { 1.0 });
         }
     }
@@ -228,6 +227,7 @@ impl Card {
 
         let length = label("", 11.0, true, 1.0, mtm);
         length.setAlignment(NSTextAlignment::Center);
+        length.setTextColor(Some(&white()));
         color_view(&length, &NSColor::colorWithWhite_alpha(0.0, 0.7), 4.0);
         view.addSubview(&length);
 
@@ -248,7 +248,7 @@ impl Card {
         // SAFETY: `trashRecording:` takes the button.
         let trash = unsafe {
             NSButton::buttonWithImage_target_action(
-                &symbol("trash", "Move to Trash"),
+                &symbol("trash", t("Move to Trash")),
                 None,
                 Some(sel!(trashRecording:)),
                 mtm,
@@ -256,7 +256,7 @@ impl Card {
         };
         trash.setBordered(false);
         trash.setContentTintColor(Some(&grey(0.6)));
-        trash.setToolTip(Some(ns_string!("Move to Trash")));
+        trash.setToolTip(Some(&NSString::from_str(t("Move to Trash"))));
         trash.setFrame(NSRect::new(
             NSPoint::new(CARD.width - TRASH - 6.0, 14.0),
             NSSize::new(TRASH, TRASH),
@@ -314,11 +314,18 @@ pub struct Ivars {
     pictures: RefCell<HashMap<PathBuf, Option<Retained<NSImage>>>>,
     /// Pictures are made one after the other, not all at once.
     queue: DispatchRetained<DispatchQueue>,
-    views: OnceCell<Views>,
+    settings: Retained<Settings>,
+    is_in_settings: Cell<bool>,
+    /// Built again for another language.
+    views: RefCell<Option<Rc<Views>>>,
 }
 
 struct Views {
     window: Retained<NSWindow>,
+    rail: Retained<Rail>,
+    /// Holds the recordings or the settings.
+    content: Retained<NSView>,
+    recordings: Retained<NSView>,
     grid: Retained<NSCollectionView>,
     count: Retained<NSTextField>,
     search: Retained<NSSearchField>,
@@ -343,13 +350,26 @@ define_class!(
         #[unsafe(method(windowDidBecomeKey:))]
         fn did_become_key(&self, _: &NSNotification) {
             self.reload();
+            // So may permissions and devices.
+            self.ivars().settings.refresh();
+        }
+
+        #[unsafe(method(windowDidResignKey:))]
+        fn did_resign_key(&self, _: &NSNotification) {
+            self.ivars().settings.stop_waiting();
+        }
+
+        #[unsafe(method(windowDidChangeOcclusionState:))]
+        fn did_change_occlusion(&self, _: &NSNotification) {
+            self.ivars().settings.play_previews();
         }
 
         #[unsafe(method(windowWillClose:))]
         fn will_close(&self, _: &NSNotification) {
             self.ivars().pictures.borrow_mut().clear();
             self.ivars().shown.borrow_mut().clear();
-            if let Some(views) = self.ivars().views.get() {
+            self.ivars().settings.close();
+            if let Some(views) = self.views() {
                 views.grid.reloadData();
             }
             crate::app::on_main(|app| app.windows_changed());
@@ -457,8 +477,9 @@ define_class!(
         fn import(&self, _: Option<&AnyObject>) {
             let panel = NSOpenPanel::openPanel(self.mtm());
             panel.setAllowsMultipleSelection(true);
-            panel.setMessage(Some(ns_string!("Choose videos to copy into your library.")));
-            panel.setPrompt(Some(ns_string!("Import")));
+            let message = t("Choose videos to copy into your library.");
+            panel.setMessage(Some(&NSString::from_str(message)));
+            panel.setPrompt(Some(&NSString::from_str(t("Import"))));
             if panel.runModal() != NSModalResponseOK {
                 return;
             }
@@ -466,11 +487,37 @@ define_class!(
             let result = files.iter().try_for_each(|file| library::import(file));
             self.reload();
             if let Err(error) = result {
-                self.alert("The video was not imported.", &error.to_string());
+                self.alert(t("The video was not imported."), &error.to_string());
             }
         }
     }
 );
+
+/// The picture of a card. Making one takes a frame of the video, which can be in 4K, so a small copy
+/// is kept.
+fn small_picture(video: &Path) -> Option<CFRetained<CGImage>> {
+    let file = library::picture_file(video).ok();
+    let kept = file.as_ref().filter(|file| file.exists());
+    if let Some(picture) = kept.and_then(|file| samples::picture(file, PICTURE_SIZE as i32)) {
+        return Some(picture);
+    }
+    let picture = media::thumbnail(video, PICTURE_SIZE)?;
+    if let Some(file) = file {
+        // Without a copy, it is made again the next time.
+        let _ = samples::save(&picture, &file);
+    }
+    Some(picture)
+}
+
+/// Lets the next change of what is in `view` fade in.
+pub fn fade(view: &NSView) {
+    let is_calm = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
+    if let Some(layer) = view.layer().filter(|_| !is_calm) {
+        let fade = CATransition::new();
+        fade.setDuration(FADE);
+        layer.addAnimation_forKey(&fade, None);
+    }
+}
 
 pub fn megabytes(bytes: u64) -> String {
     match bytes {
@@ -493,61 +540,133 @@ impl Home {
             filter: Cell::default(),
             pictures: RefCell::default(),
             queue: DispatchQueue::new("Frame Recorder thumbnails", DispatchQueueAttr::SERIAL),
-            views: OnceCell::new(),
+            settings: Settings::new(mtm),
+            is_in_settings: Cell::default(),
+            views: RefCell::default(),
         });
         // SAFETY: `init` of NSObject.
         unsafe { msg_send![super(this), init] }
     }
 
-    /// Opens the window. The app then also is in the Dock, like any other with a window.
+    /// Opens the window with the recordings. The app then also is in the Dock, like any other with a
+    /// window.
     pub fn show(&self) {
-        let views = self.ivars().views.get_or_init(|| self.build());
+        self.open(false);
+    }
+
+    /// The same with the settings.
+    pub fn show_settings(&self) {
+        self.open(true);
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.ivars().settings
+    }
+
+    fn views(&self) -> Option<Rc<Views>> {
+        self.ivars().views.borrow().clone()
+    }
+
+    fn open(&self, is_in_settings: bool) {
+        let ivars = self.ivars();
+        let views = self.views().unwrap_or_else(|| self.build(None));
+        let was_visible = self.is_visible();
+        if ivars.is_in_settings.replace(is_in_settings) != is_in_settings && was_visible {
+            fade(&views.content);
+        }
+        self.show_page(&views);
         self.reload();
-        let app = NSApplication::sharedApplication(self.mtm());
-        app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
-        views.window.makeKeyAndOrderFront(None);
-        app.activate();
+        if !was_visible {
+            let all = ivars.all.borrow();
+            let videos: Vec<_> = all.iter().map(|entry| entry.video.clone()).collect();
+            ivars.queue.exec_async(move || {
+                // What is left over only takes some space.
+                let _ = library::remove_other_pictures(&videos);
+            });
+        }
+        crate::app::with(|app| app.update_dock(true));
+        self.bring_to_front();
+    }
+
+    /// Also needed when the app leaves the Dock, because macOS then turns to another app.
+    pub fn bring_to_front(&self) {
+        if let Some(views) = self.views() {
+            views.window.makeKeyAndOrderFront(None);
+            NSApplication::sharedApplication(self.mtm()).activate();
+        }
+    }
+
+    /// Shows either the recordings or the settings.
+    fn show_page(&self, views: &Views) {
+        let ivars = self.ivars();
+        let is_in_settings = ivars.is_in_settings.get();
+        views.recordings.setHidden(is_in_settings);
+        ivars.settings.view().setHidden(!is_in_settings);
+        views
+            .rail
+            .choose(Some(if is_in_settings { SETTINGS } else { HOME }));
+        let title = if is_in_settings {
+            t("Settings")
+        } else {
+            t("Library")
+        };
+        views.window.setTitle(&NSString::from_str(title));
+        if is_in_settings {
+            ivars.settings.fill();
+            views.window.makeFirstResponder(Some(ivars.settings.view()));
+        } else {
+            ivars.settings.clear();
+        }
+    }
+
+    /// Builds what is in the window again, in the language that is set now.
+    pub fn rebuild(&self) {
+        let Some(old) = self.views() else {
+            return;
+        };
+        self.ivars().settings.clear();
+        let views = self.build(Some(old.window.clone()));
+        if self.is_visible() {
+            self.show_page(&views);
+            self.reload();
+        }
     }
 
     pub fn is_visible(&self) -> bool {
-        let views = self.ivars().views.get();
+        let views = self.views();
         views.is_some_and(|views| views.window.isVisible())
     }
 
     pub fn close(&self) {
-        if let Some(views) = self.ivars().views.get() {
+        if let Some(views) = self.views() {
             views.window.close();
         }
     }
 
     /// Shows a change on disk, if the window is open.
     pub fn refresh(&self) {
-        let views = self.ivars().views.get();
-        if views.is_some_and(|views| views.window.isVisible()) {
+        if self.is_visible() {
             self.reload();
         }
     }
 
     fn reload(&self) {
-        let Some(views) = self.ivars().views.get() else {
+        let Some(views) = self.views() else {
             return;
         };
         let (all, title, text) = match library::list() {
             Ok(all) => (
                 all,
-                "No recordings yet".into(),
-                "Record your first video, or import one.".into(),
+                t("No recordings yet"),
+                t("Record your first video, or import one.").into(),
             ),
             Err(error) => (
                 Vec::new(),
-                "The recordings cannot be shown".into(),
+                t("The recordings cannot be shown"),
                 sentence(&error.to_string()),
             ),
         };
-        let (title, text): (String, String) = (title, text);
-        views
-            .empty_title
-            .setStringValue(&NSString::from_str(&title));
+        views.empty_title.setStringValue(&NSString::from_str(title));
         views.empty_text.setStringValue(&NSString::from_str(&text));
         *self.ivars().all.borrow_mut() = all;
         self.filter();
@@ -556,7 +675,7 @@ impl Home {
     /// Applies the search, the filter and the order.
     fn filter(&self) {
         let ivars = self.ivars();
-        let Some(views) = ivars.views.get() else {
+        let Some(views) = self.views() else {
             return;
         };
         let search = views.search.stringValue().to_string().to_lowercase();
@@ -590,17 +709,16 @@ impl Home {
             button.setContentTintColor(Some(&grey(if is_chosen { 1.0 } else { 0.6 })));
         }
         let count = match all.len() {
-            1 => "1 recording".into(),
-            count => format!("{count} recordings"),
+            1 => t("1 recording").into(),
+            count => fill(t("{} recordings"), &[&count.to_string()]),
         };
         views.count.setStringValue(&NSString::from_str(&count));
         if !all.is_empty() && shown.is_empty() {
             views
                 .empty_title
-                .setStringValue(ns_string!("Nothing found"));
-            views
-                .empty_text
-                .setStringValue(ns_string!("Try another search or filter."));
+                .setStringValue(&NSString::from_str(t("Nothing found")));
+            let text = t("Try another search or filter.");
+            views.empty_text.setStringValue(&NSString::from_str(text));
         }
         views.empty.setHidden(!shown.is_empty());
 
@@ -633,7 +751,7 @@ impl Home {
         pictures.insert(video.into(), None);
         let video = video.to_owned();
         self.ivars().queue.exec_async(move || {
-            let made = media::thumbnail(&video, PICTURE_SIZE).map(Made);
+            let made = autoreleasepool(|_| small_picture(&video)).map(Made);
             crate::app::on_main(move |app| {
                 if let Some(Made(image)) = made {
                     app.home().show_picture(&video, &image);
@@ -648,7 +766,7 @@ impl Home {
         let shown = self.ivars().shown.borrow();
         let index = shown.iter().position(|entry| entry.video == video);
         // The window was closed, or the recording is gone.
-        let (Some(index), Some(views)) = (index, self.ivars().views.get()) else {
+        let (Some(index), Some(views)) = (index, self.views()) else {
             return;
         };
         self.ivars()
@@ -663,7 +781,7 @@ impl Home {
     }
 
     fn selected(&self) -> Vec<Entry> {
-        let Some(views) = self.ivars().views.get() else {
+        let Some(views) = self.views() else {
             return Vec::new();
         };
         let shown = self.ivars().shown.borrow();
@@ -675,7 +793,7 @@ impl Home {
     }
 
     fn select_under_pointer(&self) {
-        let Some(views) = self.ivars().views.get() else {
+        let Some(views) = self.views() else {
             return;
         };
         let point = views.window.mouseLocationOutsideOfEventStream();
@@ -697,7 +815,8 @@ impl Home {
 
     /// The recording of the card that `button` is on.
     fn entry_of(&self, button: &NSButton) -> Option<Entry> {
-        let grid = &self.ivars().views.get()?.grid;
+        let views = self.views()?;
+        let grid = &views.grid;
         let place = grid.convertPoint_fromView(button.bounds().mid(), Some(button));
         let path = grid.indexPathForItemAtPoint(place)?;
         let shown = self.ivars().shown.borrow();
@@ -709,8 +828,8 @@ impl Home {
         let is_open = |entry: &Entry| crate::app::with(|app| app.is_editing(&entry.video));
         let edited = entries.iter().find(|entry| is_open(entry) == Some(true));
         if let Some(entry) = edited {
-            let title = format!("“{}” is open in the editor", entry.name);
-            self.alert(&title, "close its editor first");
+            let title = fill(t("“{}” is open in the editor"), &[&entry.name]);
+            self.alert(&title, t("close its editor first"));
         }
         edited.is_some()
     }
@@ -721,15 +840,17 @@ impl Home {
         }
         let alert = NSAlert::new(self.mtm());
         let title = match entries {
-            [entry] => format!("Move “{}” to the Trash?", entry.name),
-            _ => format!("Move {} recordings to the Trash?", entries.len()),
+            [entry] => fill(t("Move “{}” to the Trash?"), &[&entry.name]),
+            _ => fill(
+                t("Move {} recordings to the Trash?"),
+                &[&entries.len().to_string()],
+            ),
         };
         alert.setMessageText(&NSString::from_str(&title));
-        alert.setInformativeText(ns_string!(
-            "Until you empty the Trash, you can take it out again."
-        ));
-        alert.addButtonWithTitle(ns_string!("Move to Trash"));
-        alert.addButtonWithTitle(ns_string!("Cancel"));
+        let text = t("Until you empty the Trash, you can take it out again.");
+        alert.setInformativeText(&NSString::from_str(text));
+        alert.addButtonWithTitle(&NSString::from_str(t("Move to Trash")));
+        alert.addButtonWithTitle(&NSString::from_str(t("Cancel")));
         if alert.runModal() != NSAlertFirstButtonReturn {
             return;
         }
@@ -738,7 +859,7 @@ impl Home {
             .try_for_each(|entry| library::trash(&entry.video));
         self.reload();
         if let Err(error) = result {
-            self.alert("The recording was not deleted.", &error.to_string());
+            self.alert(t("The recording was not deleted."), &error.to_string());
         }
     }
 
@@ -759,9 +880,9 @@ impl Home {
     fn ask_name(&self, entry: &Entry) {
         let mtm = self.mtm();
         let alert = NSAlert::new(mtm);
-        alert.setMessageText(ns_string!("Rename recording"));
-        alert.addButtonWithTitle(ns_string!("Rename"));
-        alert.addButtonWithTitle(ns_string!("Cancel"));
+        alert.setMessageText(&NSString::from_str(t("Rename recording")));
+        alert.addButtonWithTitle(&NSString::from_str(t("Rename")));
+        alert.addButtonWithTitle(&NSString::from_str(t("Cancel")));
         let area = NSRect::new(NSPoint::ZERO, NSSize::new(280.0, 24.0));
         let field = NSTextField::initWithFrame(NSTextField::alloc(mtm), area);
         field.setStringValue(&NSString::from_str(&entry.name));
@@ -773,7 +894,7 @@ impl Home {
         let result = library::rename(&entry.video, &field.stringValue().to_string());
         self.reload();
         if let Err(error) = result {
-            self.alert("The recording was not renamed.", &error.to_string());
+            self.alert(t("The recording was not renamed."), &error.to_string());
         }
     }
 
@@ -852,44 +973,34 @@ impl Home {
         view
     }
 
-    fn build_sidebar(&self) -> Retained<NSStackView> {
-        let clear = NSColor::clearColor();
+    fn build_sidebar(&self) -> (Retained<NSStackView>, Retained<Rail>) {
         let record = self.button(
-            "Record new",
+            t("Record new"),
             "record.circle",
             sel!(newRecording:),
             false,
             &accent(),
         );
-        let home = self.button(
-            "Home",
-            "house.fill",
-            sel!(showRecordings:),
-            false,
-            &grey(0.13),
-        );
-        let folder = self.button("Open folder", "folder", sel!(openFolder:), false, &clear);
-        let settings = self.button(
-            "Settings",
-            "gearshape.fill",
-            sel!(showSettings:),
-            false,
-            &clear,
-        );
-        for button in [&home, &folder, &settings] {
+        record.setContentTintColor(Some(&white()));
+        let clear = NSColor::clearColor();
+        let pages = [
+            (t("Home"), "house.fill", sel!(showRecordings:)),
+            (t("Open folder"), "folder", sel!(openFolder:)),
+            (t("Settings"), "gearshape.fill", sel!(showSettings:)),
+        ];
+        let pages = pages.map(|(name, icon, action)| {
+            let button = self.button(name, icon, action, false, &clear);
             button.setAlignment(NSTextAlignment::Left);
-        }
-        let space = self.spacer();
-        let views: [&NSView; 5] = [&record, &home, &folder, &space, &settings];
-        let sidebar = self.stack(&views, false, 6.0);
-        sidebar.setCustomSpacing_afterView(18.0, &record);
-        for button in [&record, &home, &folder, &settings] {
+            button
+        });
+        for button in pages.iter().chain([&record]) {
             button
                 .widthAnchor()
                 .constraintEqualToConstant(SIDEBAR - 2.0 * MARGIN)
                 .setActive(true);
         }
-        sidebar
+        let rail = Rail::new(pages.into(), SETTINGS, &self.spacer(), self.mtm());
+        (self.stack(&[&record, &rail], false, 18.0), rail)
     }
 
     fn build_grid(&self) -> Retained<NSCollectionView> {
@@ -933,11 +1044,11 @@ impl Home {
 
         let menu = NSMenu::new(mtm);
         for (title, action) in [
-            ("Edit", sel!(openCard:)),
-            ("Play", sel!(playRecording:)),
-            ("Rename…", sel!(renameRecording:)),
-            ("Show in Finder", sel!(revealRecording:)),
-            ("Move to Trash", sel!(trashRecording:)),
+            (t("Edit"), sel!(openCard:)),
+            (t("Play"), sel!(playRecording:)),
+            (t("Rename…"), sel!(renameRecording:)),
+            (t("Show in Finder"), sel!(revealRecording:)),
+            (t("Move to Trash"), sel!(trashRecording:)),
         ] {
             // SAFETY: `self` implements all of these.
             unsafe {
@@ -956,12 +1067,13 @@ impl Home {
         grid
     }
 
-    fn build(&self) -> Views {
+    /// Fills `window`, or a new one.
+    fn build(&self, window: Option<Retained<NSWindow>>) -> Rc<Views> {
         let mtm = self.mtm();
-        let title = label("Your recordings", 18.0, true, 1.0, mtm);
+        let title = label(t("Your recordings"), 18.0, true, 1.0, mtm);
         let count = label("", 13.0, false, 0.6, mtm);
         let search = NSSearchField::initWithFrame(NSSearchField::alloc(mtm), NSRect::ZERO);
-        search.setPlaceholderString(Some(ns_string!("Search recordings…")));
+        search.setPlaceholderString(Some(&NSString::from_str(t("Search recordings…"))));
         search.setControlSize(NSControlSize::Large);
         // SAFETY: `self` lives as long as the app.
         unsafe { search.setDelegate(Some(ProtocolObject::from_ref(self))) };
@@ -970,7 +1082,7 @@ impl Home {
             NSLayoutConstraintOrientation::Horizontal,
         );
         let import = self.button(
-            "Import",
+            t("Import"),
             "square.and.arrow.down",
             sel!(importVideo:),
             true,
@@ -981,8 +1093,8 @@ impl Home {
             .iter()
             .enumerate()
             .map(|(i, (name, _))| {
-                let button =
-                    self.button(name, "", sel!(chooseFilter:), true, &NSColor::clearColor());
+                let clear = NSColor::clearColor();
+                let button = self.button(t(name), "", sel!(chooseFilter:), true, &clear);
                 button.setTag(i as NSInteger);
                 button
             })
@@ -991,7 +1103,7 @@ impl Home {
             NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), NSRect::ZERO, false);
         order.setBordered(false);
         for name in ORDERS {
-            order.addItemWithTitle(&NSString::from_str(name));
+            order.addItemWithTitle(&NSString::from_str(t(name)));
         }
         // SAFETY: `self` implements the action, and lives as long as the app.
         unsafe {
@@ -1026,19 +1138,20 @@ impl Home {
         let empty = self.stack(&[&empty_icon, &empty_title, &empty_text], false, 10.0);
         empty.setAlignment(NSLayoutAttribute::CenterX);
 
+        let recordings = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
+        for view in [&*head as &NSView, &scroll, &empty] {
+            view.setTranslatesAutoresizingMaskIntoConstraints(false);
+            recordings.addSubview(view);
+        }
         let content = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
         color_view(&content, &grey(0.1), 16.0);
-        head.setTranslatesAutoresizingMaskIntoConstraints(false);
-        content.addSubview(&head);
-        scroll.setTranslatesAutoresizingMaskIntoConstraints(false);
-        content.addSubview(&scroll);
-        empty.setTranslatesAutoresizingMaskIntoConstraints(false);
-        content.addSubview(&empty);
+        pin(&recordings, &content, [0.0; 4]);
+        pin(self.ivars().settings.view(), &content, [0.0; 4]);
 
         let whole = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::ZERO, SIZE));
         color_view(&whole, &grey(0.03), 0.0);
         // The buttons that close and resize the window are above the sidebar.
-        let sidebar = self.build_sidebar();
+        let (sidebar, rail) = self.build_sidebar();
         pin(&content, &whole, [MARGIN, SIDEBAR, MARGIN, MARGIN]);
         sidebar.setTranslatesAutoresizingMaskIntoConstraints(false);
         whole.addSubview(&sidebar);
@@ -1053,23 +1166,23 @@ impl Home {
                 .bottomAnchor()
                 .constraintEqualToAnchor_constant(&whole.bottomAnchor(), -MARGIN),
             head.topAnchor()
-                .constraintEqualToAnchor_constant(&content.topAnchor(), PADDING),
+                .constraintEqualToAnchor_constant(&recordings.topAnchor(), PADDING),
             head.leadingAnchor()
-                .constraintEqualToAnchor_constant(&content.leadingAnchor(), PADDING),
+                .constraintEqualToAnchor_constant(&recordings.leadingAnchor(), PADDING),
             head.trailingAnchor()
-                .constraintEqualToAnchor_constant(&content.trailingAnchor(), -PADDING),
+                .constraintEqualToAnchor_constant(&recordings.trailingAnchor(), -PADDING),
             scroll
                 .topAnchor()
                 .constraintEqualToAnchor_constant(&head.bottomAnchor(), 14.0),
             scroll
                 .leadingAnchor()
-                .constraintEqualToAnchor(&content.leadingAnchor()),
+                .constraintEqualToAnchor(&recordings.leadingAnchor()),
             scroll
                 .trailingAnchor()
-                .constraintEqualToAnchor(&content.trailingAnchor()),
+                .constraintEqualToAnchor(&recordings.trailingAnchor()),
             scroll
                 .bottomAnchor()
-                .constraintEqualToAnchor(&content.bottomAnchor()),
+                .constraintEqualToAnchor(&recordings.bottomAnchor()),
             empty
                 .centerXAnchor()
                 .constraintEqualToAnchor(&scroll.centerXAnchor()),
@@ -1079,10 +1192,19 @@ impl Home {
         ];
         NSLayoutConstraint::activateConstraints(&NSArray::from_retained_slice(&constraints));
 
-        let window = dark_window("Library", &whole, SIZE, MIN_SIZE, mtm);
-        window.setDelegate(Some(ProtocolObject::from_ref(self)));
-        Views {
+        let window = if let Some(window) = window {
+            window.setContentView(Some(&whole));
+            window
+        } else {
+            let window = plain_window(t("Library"), &whole, SIZE, MIN_SIZE, mtm);
+            window.setDelegate(Some(ProtocolObject::from_ref(self)));
+            window
+        };
+        let views = Rc::new(Views {
             window,
+            rail,
+            content,
+            recordings,
             grid,
             count,
             search,
@@ -1091,6 +1213,8 @@ impl Home {
             empty,
             empty_title,
             empty_text,
-        }
+        });
+        self.ivars().views.replace(Some(views.clone()));
+        views
     }
 }

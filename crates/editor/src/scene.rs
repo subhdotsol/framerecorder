@@ -41,7 +41,7 @@ pub enum Focus {
     Point(Point),
 }
 
-/// Seconds in the video.
+/// Seconds on the reel.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Zoom {
     pub start: f64,
@@ -167,7 +167,7 @@ impl Default for Facecam {
     }
 }
 
-/// Seconds in the video.
+/// Seconds on the reel.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Word {
     pub start: f64,
@@ -228,7 +228,7 @@ impl Default for Captions {
     }
 }
 
-/// Seconds in the video.
+/// Seconds on the reel.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Caption {
     pub start: f64,
@@ -237,6 +237,51 @@ pub struct Caption {
     /// When each word is spoken. Empty if that is not known.
     #[serde(default)]
     pub words: Vec<Word>,
+}
+
+/// Another video on the reel. Its length is kept, so that the times of everything after it stay
+/// right even if the file changes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Extra {
+    pub path: PathBuf,
+    pub length: f64,
+}
+
+/// Music or another sound. Its place is in the finished video, so that it plays on over cuts.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Sound {
+    pub path: PathBuf,
+    pub start: f64,
+    pub length: f64,
+    /// Seconds of the file that are left out at its start.
+    pub offset: f64,
+    /// The length of the file.
+    pub whole: f64,
+    pub volume: f64,
+}
+
+/// Text on the video. Seconds on the reel.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Note {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+    /// Its middle.
+    pub place: Point,
+    /// 1 is as large as captions.
+    pub size: f32,
+    pub color: Color,
+    pub style: CaptionStyle,
+}
+
+/// How quickly the video zooms.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Pace {
+    #[default]
+    Focused,
+    /// Slower and gentler.
+    Cinematic,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -258,8 +303,14 @@ pub struct Scene {
     pub pointer: Pointer,
     pub facecam: Facecam,
     pub zooms: Vec<Zoom>,
-    /// What to keep of the recording, in order. Nothing means all of it.
+    pub pace: Pace,
+    /// Moves on to the next zoom if it is close, instead of zooming out in between.
+    pub connects_zooms: bool,
+    /// The clips, in order. Nothing means the whole recording.
     pub parts: Vec<Part>,
+    pub extras: Vec<Extra>,
+    pub sounds: Vec<Sound>,
+    pub notes: Vec<Note>,
     pub captions: Vec<Caption>,
     pub caption_look: Captions,
 }
@@ -278,7 +329,12 @@ impl Default for Scene {
             pointer: Pointer::default(),
             facecam: Facecam::default(),
             zooms: Vec::new(),
+            pace: Pace::default(),
+            connects_zooms: true,
             parts: Vec::new(),
+            extras: Vec::new(),
+            sounds: Vec::new(),
+            notes: Vec::new(),
             captions: Vec::new(),
             caption_look: Captions::default(),
         }
@@ -301,5 +357,18 @@ impl Scene {
         let draft = video.with_extension("edit.draft");
         fs::write(&draft, serde_json::to_vec_pretty(self)?)?;
         fs::rename(draft, path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_files_still_open() {
+        let text = r#"{"version":1,"parts":[{"start":1.0,"end":2.0}],"padding":0.2,"corner":"x"}"#;
+        let scene: Scene = serde_json::from_str(text).unwrap();
+        assert_eq!(scene.parts, [Part::new(1.0, 2.0)]);
+        assert!(scene.sounds.is_empty() && scene.connects_zooms);
     }
 }

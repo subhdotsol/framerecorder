@@ -15,7 +15,7 @@ block2 = "0.6"
 dispatch2 = "0.3"
 objc2 = { version = "=0.6.5", default-features = false, features = ["std"] }
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
-    "std", "NSAccessibility", "NSAccessibilityProtocols", "NSActionCell", "NSAlert", "NSAppearance", "NSApplication", "NSAttributedString", "NSBezierPath", "NSBox", "NSButton", "NSButtonCell", "NSCell", "NSClipView", "NSClickGestureRecognizer", "NSCollectionView", "NSCollectionViewFlowLayout", "NSCollectionViewLayout", "NSColor", "NSColorSpace", "NSColorWell", "NSGraphicsContext", "NSControl", "NSCursor", "NSEvent", "NSFont", "NSFontDescriptor", "NSGestureRecognizer", "NSGradient", "NSGraphics", "NSImage",
+    "std", "NSAccessibility", "NSAccessibilityProtocols", "NSActionCell", "NSAlert", "NSAppearance", "NSApplication", "NSAttributedString", "NSBezierPath", "NSBox", "NSButton", "NSButtonCell", "NSCell", "NSClipView", "NSClickGestureRecognizer", "NSCollectionView", "NSCollectionViewFlowLayout", "NSCollectionViewLayout", "NSColor", "NSColorList", "NSColorSpace", "NSColorWell", "NSGraphicsContext", "NSControl", "NSCursor", "NSEvent", "NSFont", "NSFontDescriptor", "NSGestureRecognizer", "NSGradient", "NSGraphics", "NSImage",
     "NSImageCell", "NSImageView", "NSLayoutAnchor", "NSLayoutConstraint", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPanel", "NSParagraphStyle", "NSPopUpButton", "NSPopover", "NSProgressIndicator", "NSPopUpButtonCell", "NSMenuItemCell", "NSResponder",
     "NSRunningApplication", "NSSavePanel", "NSSearchField", "NSScroller", "NSSlider", "NSSliderCell", "NSSwitch", "NSScreen", "NSScrollView", "NSStackView", "NSStatusBar", "NSStatusBarButton",
     "NSStatusItem", "NSStringDrawing", "NSText", "NSTextField", "NSTextView", "NSTrackingArea", "NSUserInterfaceItemIdentification", "NSUserInterfaceLayout", "NSView", "NSViewController", "NSWindow", "NSWorkspace",
@@ -24,9 +24,9 @@ objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
 objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std"] }
 objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["std", "CGImage"] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = [
-    "std", "NSArray", "NSAttributedString", "NSRange", "NSDate", "NSDateFormatter", "NSDictionary", "NSEnumerator", "NSError", "NSFileManager", "NSFormatter", "NSIndexPath", "NSSet", "NSGeometry", "NSNotification", "NSRunLoop", "NSObject", "NSString", "NSThread",
+    "std", "NSArray", "NSAttributedString", "NSRange", "NSDate", "NSDateFormatter", "NSDictionary", "NSEnumerator", "NSError", "NSFileManager", "NSFormatter", "NSIndexPath", "NSSet", "NSGeometry", "NSLocale", "NSNotification", "NSRunLoop", "NSObject", "NSString", "NSThread",
     "NSURL", "NSUserDefaults", "NSValue", "objc2-core-foundation",
 ] }
-objc2-quartz-core = { version = "=0.3.2", default-features = false, features = ["std", "CADisplayLink", "CALayer", "CAMediaTimingFunction", "CAMetalLayer", "CATransaction", "objc2-core-foundation", "objc2-core-graphics"] }
+objc2-quartz-core = { version = "=0.3.2", default-features = false, features = ["std", "CAAnimation", "CADisplayLink", "CALayer", "CAMediaTimingFunction", "CAMetalLayer", "CATransaction", "objc2-core-foundation", "objc2-core-graphics"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

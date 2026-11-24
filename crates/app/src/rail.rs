@@ -1,25 +1,28 @@
-//! The icon bar of the editor. A light follows the mouse from icon to icon, and another one glides
-//! to the chosen icon.
+//! A bar of buttons, like the icons of the editor and the sections of the settings. A light follows
+//! the mouse from button to button, and another one glides to the chosen one.
 
 use std::cell::Cell;
 
+use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::*;
 use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect};
 use objc2_quartz_core::{CALayer, CAMediaTimingFunction, CATransaction};
 
-use crate::home::{accent, grey};
+use crate::theme::{self, accent, grey};
 use crate::widgets::stack;
 
 const GLIDE: f64 = 0.24;
 const FADE: f64 = 0.16;
 const RADIUS: f64 = 9.0;
-/// Between two icons. The light moves on in the middle of it.
-const GAP: f64 = 8.0;
+/// Between two buttons. The light moves on in the middle of it.
+pub const GAP: f64 = 8.0;
 
 pub struct Ivars {
     buttons: Vec<Retained<NSButton>>,
+    /// Next to each other, instead of below each other.
+    is_row: bool,
     hover: Retained<CALayer>,
     chosen: Retained<CALayer>,
     hovered: Cell<Option<usize>>,
@@ -55,8 +58,21 @@ define_class!(
         fn layout(&self) {
             // SAFETY: `layout` of NSView.
             unsafe { let _: () = msg_send![super(self), layout]; }
-            // The icons have new places, and the lights are there at once.
+            // The icons only get their new places after this view.
+            for view in self.subviews() {
+                view.layoutSubtreeIfNeeded();
+            }
+            // The lights are there at once.
             still(|| self.place());
+        }
+
+        // Every window with colored layers has one of these.
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn did_change_appearance(&self) {
+            // SAFETY: the same method of NSView.
+            unsafe { let _: () = msg_send![super(self), viewDidChangeEffectiveAppearance]; }
+            // Later, because the views next to this one do not know the new appearance yet.
+            DispatchQueue::main().exec_async(theme::refresh);
         }
     }
 );
@@ -77,33 +93,48 @@ impl Rail {
         space: &NSView,
         mtm: MainThreadMarker,
     ) -> Retained<Self> {
-        let light = |white| {
-            let layer = CALayer::new();
-            layer.setBackgroundColor(Some(&grey(white).CGColor()));
-            layer.setCornerRadius(RADIUS);
-            layer.setOpacity(0.0);
-            // Below the icons.
-            layer.setZPosition(-1.0);
-            layer
-        };
         let mut views: Vec<&NSView> = buttons.iter().map(|button| -> &NSView { button }).collect();
         views.insert(at_top, space);
         let list = stack(&views, false, GAP, mtm);
+        Self::around(&list, buttons, false, mtm)
+    }
+
+    /// `buttons` from left to right.
+    pub fn row(buttons: Vec<Retained<NSButton>>, mtm: MainThreadMarker) -> Retained<Self> {
+        let views: Vec<&NSView> = buttons.iter().map(|button| -> &NSView { button }).collect();
+        let list = stack(&views, true, GAP, mtm);
+        Self::around(&list, buttons, true, mtm)
+    }
+
+    /// `list` contains the buttons.
+    fn around(
+        list: &NSView,
+        buttons: Vec<Retained<NSButton>>,
+        is_row: bool,
+        mtm: MainThreadMarker,
+    ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(Ivars {
-            hover: light(0.13),
-            chosen: light(0.17),
             buttons,
+            is_row,
+            hover: CALayer::new(),
+            chosen: CALayer::new(),
             hovered: Cell::default(),
             choice: Cell::default(),
         });
         // SAFETY: `init` of NSView.
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         this.setWantsLayer(true);
-        if let Some(layer) = this.layer() {
-            layer.addSublayer(&this.ivars().hover);
-            layer.addSublayer(&this.ivars().chosen);
+        for (light, white) in [(&this.ivars().hover, 0.13), (&this.ivars().chosen, 0.17)] {
+            theme::color_layer(light, &this, &grey(white));
+            light.setCornerRadius(RADIUS);
+            light.setOpacity(0.0);
+            // Below the icons.
+            light.setZPosition(-1.0);
+            if let Some(layer) = this.layer() {
+                layer.addSublayer(light);
+            }
         }
-        crate::home::pin(&list, &this, [0.0; 4]);
+        crate::home::pin(list, &this, [0.0; 4]);
         let options = NSTrackingAreaOptions::MouseEnteredAndExited
             | NSTrackingAreaOptions::MouseMoved
             | NSTrackingAreaOptions::ActiveInKeyWindow
@@ -122,6 +153,10 @@ impl Rail {
         this
     }
 
+    pub fn choice(&self) -> Option<usize> {
+        self.ivars().choice.get()
+    }
+
     /// Glides to an icon, or shows that none is chosen.
     pub fn choose(&self, number: Option<usize>) {
         if self.ivars().choice.replace(number) != number {
@@ -133,8 +168,13 @@ impl Rail {
     fn hover(&self, mouse: Option<NSPoint>) {
         let number = mouse.and_then(|mouse| {
             let near = |button: &Retained<NSButton>| {
-                let area = self.area(button);
-                (area.min().y - GAP / 2.0..area.max().y + GAP / 2.0).contains(&mouse.y)
+                let (min, max) = (self.area(button).min(), self.area(button).max());
+                let (min, max, mouse) = if self.ivars().is_row {
+                    (min.x, max.x, mouse.x)
+                } else {
+                    (min.y, max.y, mouse.y)
+                };
+                (min - GAP / 2.0..max + GAP / 2.0).contains(&mouse)
             };
             self.ivars().buttons.iter().position(near)
         });

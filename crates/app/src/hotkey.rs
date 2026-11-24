@@ -1,11 +1,14 @@
-//! One keyboard shortcut that works in every app: ⌥⌘R starts and stops a recording.
+//! One keyboard shortcut that works in every app. It starts and stops a recording.
 //!
 //! This is the only way to get one without the permission to watch all keys.
 
 use std::ffi::c_void;
 use std::ptr;
 
+use objc2_app_kit::NSEventModifierFlags;
+
 use crate::app;
+use crate::shortcuts::StartStop;
 
 type Handler = extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i32;
 
@@ -46,9 +49,13 @@ unsafe extern "C" {
 
 const KEYBOARD: u32 = u32::from_be_bytes(*b"keyb");
 const PRESSED: u32 = 5;
-const R: u32 = 15;
-const COMMAND: u32 = 1 << 8;
-const OPTION: u32 = 1 << 11;
+/// The modifiers, and what Carbon calls them.
+const MODIFIERS: [(NSEventModifierFlags, u32); 4] = [
+    (NSEventModifierFlags::Command, 1 << 8),
+    (NSEventModifierFlags::Shift, 1 << 9),
+    (NSEventModifierFlags::Option, 1 << 11),
+    (NSEventModifierFlags::Control, 1 << 12),
+];
 
 /// The shortcut works for as long as this exists.
 pub struct HotKey {
@@ -63,7 +70,10 @@ extern "C" fn pressed(_: *mut c_void, _: *mut c_void, _: *mut c_void) -> i32 {
 
 impl HotKey {
     /// Fails if another app already has the shortcut.
-    pub fn new() -> Option<Self> {
+    pub fn new(shortcut: &StartStop) -> Option<Self> {
+        let held = MODIFIERS.iter();
+        let held = held.filter(|(modifier, _)| shortcut.keys.modifiers.contains(*modifier));
+        let modifiers = held.map(|(_, carbon)| carbon).sum();
         let kinds = EventKind {
             class: KEYBOARD,
             kind: PRESSED,
@@ -80,7 +90,7 @@ impl HotKey {
             if InstallEventHandler(target, pressed, 1, &kinds, ptr::null_mut(), &mut handler) != 0 {
                 return None;
             }
-            if RegisterEventHotKey(R, COMMAND | OPTION, id, target, 0, &mut key) != 0 {
+            if RegisterEventHotKey(shortcut.code.into(), modifiers, id, target, 0, &mut key) != 0 {
                 RemoveEventHandler(handler);
                 return None;
             }

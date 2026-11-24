@@ -1,56 +1,97 @@
-//! The timeline of the editor: the parts of the video that are kept, and the zooms. Both can be
-//! dragged.
+//! The timeline of the editor: the clips, and below them zooms, texts and sounds. All of them can
+//! be dragged. It can be zoomed and scrolled.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use editor::cuts::Cuts;
-use editor::scene::Zoom;
+use editor::scene::Scene;
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::*;
 use objc2_foundation::{NSDictionary, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::{CALayer, CATransaction};
 
-use crate::home::{accent, grey};
+use crate::lang::t;
 use crate::panel::clock;
 use crate::studio::{self, Selection, Studio};
+use crate::theme::{accent, grey, white};
+use crate::widgets::small_symbol;
 
-pub const HEIGHT: f64 = 128.0;
 const SIDE: f64 = 18.0;
 const RULER: f64 = 22.0;
+/// Top and height of each row. Texts and sounds only have one if there are any.
 const VIDEO: (f64, f64) = (28.0, 50.0);
-const ZOOMS: (f64, f64) = (88.0, 28.0);
+const ZOOMS: (f64, f64) = (86.0, 28.0);
+const ROW: f64 = 28.0;
+const GAP: f64 = 6.0;
+const BOTTOM: f64 = 12.0;
 /// How close to its end something is made longer or shorter instead of moved.
 const EDGE: f64 = 8.0;
-/// Seconds. A shorter zoom would only shake the picture.
+/// A clip is only moved after this many points, so that a click does not change anything.
+const SLACK: f64 = 6.0;
+/// Seconds. Shorter ones would only flash by.
 const SHORTEST: f64 = 0.5;
-/// Pictures of the video, over its whole length.
+/// Pictures of a video, over its whole length.
 pub const PICTURES: usize = 40;
+/// How many points a second is wide at most.
+const CLOSEST: f64 = 400.0;
 
-/// What a drag changes. Zooms and parts are meant by their number.
+/// A drag of something with a start and an end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hold {
+    Start,
+    End,
+    /// All of it, with the distance from its start to the pointer in seconds.
+    Whole(f64),
+}
+
+/// What a drag changes. Everything is meant by its number.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Grab {
     Time,
-    /// With the distance from the start of the zoom to the pointer.
-    Zoom(usize, f64),
-    ZoomStart(usize),
-    ZoomEnd(usize),
-    /// The start or the end of a part, where it was in the recording, and where the drag began.
-    Part {
+    Zoom(usize, Hold),
+    Note(usize, Hold),
+    Sound(usize, Hold),
+    /// The start or the end of a clip, and what it was on the reel when the drag began.
+    Trim {
         number: usize,
         is_start: bool,
         moment: f64,
-        from: f64,
     },
+    /// The end of a clip, to play it faster or slower.
+    Stretch(usize),
+    /// A clip that goes to another place, once it has been dragged far enough.
+    Move(usize),
+}
+
+/// A drag that is going on.
+#[derive(Clone, Debug)]
+struct Drag {
+    grab: Grab,
+    /// Where it began.
+    from: f64,
+    /// Clips as they will be. The video only changes when the button is let go.
+    trial: Option<Cuts>,
+    /// Where a moved clip will go: before the one with this number.
+    place: Option<usize>,
+    /// The scale stays the same during a drag, or things would run away from the pointer.
+    scale: f64,
 }
 
 pub struct Ivars {
-    grab: Cell<Option<Grab>>,
-    /// Parts while they are trimmed. The video only changes when the button is let go.
-    trial: RefCell<Option<Cuts>>,
+    drag: RefCell<Option<Drag>>,
     playhead: Retained<CALayer>,
-    /// Some are missing until they are made.
-    pictures: RefCell<Vec<Option<Retained<NSImage>>>>,
+    /// How much larger than fitting into the window, and the first second that is shown.
+    zoom: Cell<f64>,
+    offset: Cell<f64>,
+    /// Set right after the view exists.
+    height: OnceCell<Retained<NSLayoutConstraint>>,
+    /// By the number of the video on the reel. Some are missing until they are made.
+    pictures: RefCell<Vec<Vec<Option<Retained<NSImage>>>>>,
+    /// How loud sound files are, over their whole length. Empty until it is known.
+    waves: RefCell<HashMap<PathBuf, Vec<f32>>>,
 }
 
 define_class!(
@@ -82,79 +123,63 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             let point = self.convertPoint_fromView(event.locationInWindow(), None);
-            studio::with(|studio| {
-                let (grab, selection) = self.grab_at(studio, point);
-                self.ivars().grab.set(Some(grab));
-                studio.select(selection);
-                match grab {
-                    Grab::Time => studio.go_to(self.time_at(studio, point.x)),
-                    Grab::Part { .. } => *self.ivars().trial.borrow_mut() = Some(studio.cuts()),
-                    _ => {}
-                }
-            });
+            let is_stretching = event.modifierFlags().contains(NSEventModifierFlags::Option);
+            studio::with(|studio| self.press(studio, point, is_stretching));
         }
 
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, event: &NSEvent) {
             let point = self.convertPoint_fromView(event.locationInWindow(), None);
-            studio::with(|studio| {
-                let time = self.time_at(studio, point.x);
-                match self.ivars().grab.get() {
-                    Some(Grab::Time) => studio.go_to(time),
-                    Some(Grab::Part {
-                        number,
-                        is_start,
-                        moment,
-                        from,
-                    }) => {
-                        // From the parts as they were, or the edge would run away from the pointer.
-                        let mut cuts = studio.cuts();
-                        let moment = moment + self.seconds(studio, point.x - from);
-                        cuts.trim(number, is_start, moment, studio.recorded());
-                        *self.ivars().trial.borrow_mut() = Some(cuts);
-                        self.setNeedsDisplay(true);
-                    }
-                    Some(grab) => {
-                        let mut zooms = studio.zooms();
-                        let moment = studio.cuts().to_recording(time);
-                        drag(&mut zooms, grab, moment, studio.recorded());
-                        studio.set_zooms(zooms);
-                    }
-                    None => {}
-                }
-            });
+            studio::with(|studio| self.pull(studio, point.x));
         }
 
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, _: &NSEvent) {
-            self.ivars().grab.set(None);
-            let trial = self.ivars().trial.take();
-            if let Some(cuts) = trial {
-                studio::with(|studio| studio.set_cuts(&cuts));
-            }
+            studio::with(|studio| self.release(studio));
+        }
+
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            let point = self.convertPoint_fromView(event.locationInWindow(), None);
+            let zooms = event.modifierFlags().intersects(
+                NSEventModifierFlags::Command.union(NSEventModifierFlags::Control),
+            );
+            studio::with(|studio| {
+                if zooms {
+                    self.magnify(studio, (event.scrollingDeltaY() / 60.0).exp(), point.x);
+                } else {
+                    let (x, y) = (event.scrollingDeltaX(), event.scrollingDeltaY());
+                    let by = if x.abs() > y.abs() { x } else { y };
+                    self.scroll_to(studio, self.ivars().offset.get() - by / self.scale(studio));
+                }
+            });
+        }
+
+        #[unsafe(method(magnifyWithEvent:))]
+        fn magnify_with(&self, event: &NSEvent) {
+            let point = self.convertPoint_fromView(event.locationInWindow(), None);
+            studio::with(|studio| self.magnify(studio, 1.0 + event.magnification(), point.x));
+        }
+
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, size: NSSize) {
+            // SAFETY: `setFrameSize:` of NSView.
+            unsafe { let _: () = msg_send![super(self), setFrameSize: size]; }
+            self.setNeedsDisplay(true);
         }
     }
 );
 
-/// Changes one zoom. It stays in the video and never overlaps its neighbors.
-fn drag(zooms: &mut [Zoom], grab: Grab, time: f64, length: f64) {
-    let (Grab::Zoom(i, _) | Grab::ZoomStart(i) | Grab::ZoomEnd(i)) = grab else {
-        return;
-    };
-    let from = i.checked_sub(1).map_or(0.0, |i| zooms[i].end);
-    let to = zooms.get(i + 1).map_or(length, |next| next.start);
-    let Some(zoom) = zooms.get_mut(i) else {
-        return;
-    };
+/// Changes a range that stays between `from` and `to`.
+fn pull((start, end): (f64, f64), grab: Hold, time: f64, (from, to): (f64, f64)) -> (f64, f64) {
     match grab {
-        Grab::Zoom(_, offset) => {
-            let long = zoom.end - zoom.start;
-            zoom.start = (time - offset).min(to - long).max(from);
-            zoom.end = zoom.start + long;
+        Hold::Whole(offset) => {
+            let long = end - start;
+            let start = (time - offset).min(to - long).max(from);
+            (start, start + long)
         }
-        Grab::ZoomStart(_) => zoom.start = time.min(zoom.end - SHORTEST).max(from),
-        Grab::ZoomEnd(_) => zoom.end = time.max(zoom.start + SHORTEST).min(to),
-        Grab::Time | Grab::Part { .. } => {}
+        Hold::Start => (time.min(end - SHORTEST).max(from), end),
+        Hold::End => (start, time.max(start + SHORTEST).min(to)),
     }
 }
 
@@ -174,18 +199,43 @@ fn rounded(area: NSRect, radius: f64) -> Retained<NSBezierPath> {
     NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(area, radius, radius)
 }
 
+fn right(area: NSRect) -> f64 {
+    area.origin.x + area.size.width
+}
+
+/// `2×`, `1.25×`.
+pub fn speed_name(speed: f64) -> String {
+    format!("{}×", (speed * 100.0).round() / 100.0)
+}
+
+/// The color of the texts and of the sounds, next to the blue of the zooms.
+fn purple() -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(0.55, 0.36, 0.93, 1.0)
+}
+
+fn green() -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(0.13, 0.62, 0.44, 1.0)
+}
+
 impl Tracks {
     pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(Ivars {
-            grab: Cell::default(),
-            trial: RefCell::default(),
+            drag: RefCell::default(),
             playhead: CALayer::new(),
-            pictures: RefCell::new(vec![None; PICTURES]),
+            zoom: Cell::new(1.0),
+            offset: Cell::default(),
+            height: OnceCell::new(),
+            pictures: RefCell::default(),
+            waves: RefCell::default(),
         });
         // SAFETY: `init` of NSView.
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
+        let height = this.heightAnchor().constraintEqualToConstant(0.0);
+        height.setActive(true);
+        let _ = this.ivars().height.set(height);
         this.setWantsLayer(true);
         if let Some(layer) = this.layer() {
+            layer.setMasksToBounds(true);
             let playhead = &this.ivars().playhead;
             let red = NSColor::colorWithSRGBRed_green_blue_alpha(0.94, 0.27, 0.27, 1.0);
             playhead.setBackgroundColor(Some(&red.CGColor()));
@@ -202,22 +252,68 @@ impl Tracks {
         this
     }
 
-    pub fn set_picture(&self, number: usize, picture: Retained<NSImage>) {
-        if let Some(place) = self.ivars().pictures.borrow_mut().get_mut(number) {
+    /// The height that all rows of `scene` need.
+    pub fn height_for(scene: &Scene) -> f64 {
+        let rows = usize::from(!scene.notes.is_empty()) + usize::from(!scene.sounds.is_empty());
+        ZOOMS.0 + ZOOMS.1 + rows as f64 * (ROW + GAP) + BOTTOM
+    }
+
+    /// The rows of the texts and of the sounds.
+    fn rows(scene: &Scene) -> ((f64, f64), (f64, f64)) {
+        let notes = ZOOMS.0 + ZOOMS.1 + GAP;
+        let sounds = if scene.notes.is_empty() {
+            notes
+        } else {
+            notes + ROW + GAP
+        };
+        ((notes, ROW), (sounds, ROW))
+    }
+
+    pub fn set_picture(&self, source: usize, number: usize, picture: Retained<NSImage>) {
+        let mut pictures = self.ivars().pictures.borrow_mut();
+        let place = pictures.get_mut(source).and_then(|own| own.get_mut(number));
+        if let Some(place) = place {
             *place = Some(picture);
             self.setNeedsDisplay(true);
         }
     }
 
-    /// Moves the line that shows the current moment. Nothing is drawn again for that.
-    pub fn show_time(&self, time: f64, length: f64) {
-        let x = SIDE + time / length.max(0.001) * self.width();
+    /// The pictures of this video are being made.
+    pub fn expect_pictures(&self, source: usize) {
+        let pictures = &mut *self.ivars().pictures.borrow_mut();
+        if pictures.len() <= source {
+            pictures.resize(source + 1, vec![None; PICTURES]);
+        }
+    }
+
+    /// Whether the pictures of this video are there or on their way.
+    pub fn has_pictures(&self, source: usize) -> bool {
+        self.ivars().pictures.borrow().len() > source
+    }
+
+    pub fn has_wave(&self, sound: &Path) -> bool {
+        self.ivars().waves.borrow().contains_key(sound)
+    }
+
+    pub fn set_wave(&self, sound: PathBuf, wave: Vec<f32>) {
+        self.ivars().waves.borrow_mut().insert(sound, wave);
+        self.setNeedsDisplay(true);
+    }
+
+    /// Moves the line that shows the current moment. Nothing is drawn again for that, unless the
+    /// timeline has to follow.
+    pub fn show_time(&self, studio: &Studio, time: f64, is_playing: bool) {
+        let x = self.x(studio, time);
+        if is_playing && !(0.0..=self.bounds().size.width - SIDE).contains(&x) {
+            self.scroll_to(studio, time - 0.05 * self.shown(studio));
+        }
+        let x = self.x(studio, time);
         // Without this, the line would glide after the video.
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         self.ivars().playhead.setFrame(NSRect::new(
             NSPoint::new(x - 0.75, RULER - 8.0),
-            NSSize::new(1.5, HEIGHT - RULER + 4.0),
+            NSSize::new(1.5, self.bounds().size.height - RULER + 4.0),
         ));
         CATransaction::commit();
     }
@@ -226,166 +322,520 @@ impl Tracks {
         (self.bounds().size.width - 2.0 * SIDE).max(1.0)
     }
 
-    /// The parts to show, which may just be dragged.
-    fn cuts(&self, studio: &Studio) -> Cuts {
-        let trial = self.ivars().trial.borrow().clone();
-        trial.unwrap_or_else(|| studio.cuts())
-    }
-
-    /// How many seconds of the video `width` stands for.
-    fn seconds(&self, studio: &Studio, width: f64) -> f64 {
-        width / self.width() * studio.length()
-    }
-
-    fn time_at(&self, studio: &Studio, x: f64) -> f64 {
-        self.seconds(studio, x - SIDE).clamp(0.0, studio.length())
-    }
-
-    fn area(&self, start: f64, end: f64, (top, height): (f64, f64), length: f64) -> NSRect {
-        let place = |time: f64| SIDE + time / length * self.width();
-        NSRect::new(
-            NSPoint::new(place(start), top),
-            NSSize::new((place(end) - place(start)).max(2.0), height),
+    /// Points for each second.
+    fn scale(&self, studio: &Studio) -> f64 {
+        let drag = self.ivars().drag.borrow();
+        drag.as_ref().map_or_else(
+            || self.width() / studio.length().max(0.001) * self.ivars().zoom.get(),
+            |drag| drag.scale,
         )
     }
 
-    /// The zooms that can be seen, with their number and place.
-    fn zooms(&self, studio: &Studio) -> Vec<(usize, Zoom, NSRect)> {
-        let cuts = self.cuts(studio);
-        let zooms = studio.zooms().into_iter().enumerate();
-        let zooms = zooms.filter_map(|(i, zoom)| {
-            let (start, end) = (cuts.to_video(zoom.start), cuts.to_video(zoom.end));
-            // Everything of it may have been cut out.
-            (end - start > 0.01).then(|| (i, zoom, self.area(start, end, ZOOMS, cuts.length())))
-        });
-        zooms.collect()
+    /// Seconds that fit into the view.
+    fn shown(&self, studio: &Studio) -> f64 {
+        self.width() / self.scale(studio)
     }
 
-    /// The parts with their place.
-    fn parts(&self, cuts: &Cuts) -> Vec<NSRect> {
+    fn x(&self, studio: &Studio, time: f64) -> f64 {
+        SIDE + (time - self.ivars().offset.get()) * self.scale(studio)
+    }
+
+    fn time(&self, studio: &Studio, x: f64) -> f64 {
+        self.ivars().offset.get() + (x - SIDE) / self.scale(studio)
+    }
+
+    fn scroll_to(&self, studio: &Studio, offset: f64) {
+        let last = (studio.length() - self.shown(studio)).max(0.0);
+        self.ivars().offset.set(offset.clamp(0.0, last));
+        self.setNeedsDisplay(true);
+        self.show_time(studio, studio.time(), false);
+    }
+
+    /// Makes everything wider by `factor`, around the point at `x`.
+    fn magnify(&self, studio: &Studio, factor: f64, x: f64) {
+        let time = self.time(studio, x);
+        self.set_zoom(studio, self.ivars().zoom.get() * factor);
+        self.scroll_to(studio, time - (x - SIDE) / self.scale(studio));
+        studio.timeline_zoomed();
+    }
+
+    fn largest(&self, studio: &Studio) -> f64 {
+        (CLOSEST * studio.length() / self.width()).max(1.0)
+    }
+
+    fn set_zoom(&self, studio: &Studio, zoom: f64) {
+        let zoom = zoom.clamp(1.0, self.largest(studio));
+        self.ivars().zoom.set(zoom);
+    }
+
+    /// How far it is zoomed in, from 0 to 1.
+    pub fn zoom_part(&self, studio: &Studio) -> f64 {
+        let largest = self.largest(studio).ln();
+        if largest > 0.0 {
+            self.ivars().zoom.get().ln() / largest
+        } else {
+            0.0
+        }
+    }
+
+    /// Zooms around the current moment.
+    pub fn set_zoom_part(&self, studio: &Studio, part: f64) {
+        let time = studio.time();
+        let x = self.x(studio, time).clamp(SIDE, SIDE + self.width());
+        self.set_zoom(studio, (self.largest(studio).ln() * part).exp());
+        self.scroll_to(studio, time - (x - SIDE) / self.scale(studio));
+    }
+
+    /// Clips may have become fewer, so that there is less to scroll.
+    pub fn show_changes(&self, studio: &Studio) {
+        self.set_zoom(studio, self.ivars().zoom.get());
+        self.scroll_to(studio, self.ivars().offset.get());
+    }
+
+    /// The clips to show, which may just be dragged.
+    fn cuts(&self, studio: &Studio) -> Cuts {
+        let drag = self.ivars().drag.borrow();
+        let trial = drag.as_ref().and_then(|drag| drag.trial.clone());
+        trial.unwrap_or_else(|| studio.cuts())
+    }
+
+    fn area(&self, studio: &Studio, (start, end): (f64, f64), row: (f64, f64)) -> NSRect {
+        let (left, right) = (self.x(studio, start), self.x(studio, end));
+        NSRect::new(
+            NSPoint::new(left, row.0),
+            NSSize::new((right - left).max(2.0), row.1),
+        )
+    }
+
+    /// The clips with their place.
+    fn clips(&self, studio: &Studio, cuts: &Cuts) -> Vec<NSRect> {
         let mut before = 0.0;
-        let parts = cuts.parts().iter().map(|part| {
-            let area = self.area(before, before + part.length(), VIDEO, cuts.length());
+        let clips = cuts.parts().iter().map(|part| {
+            let area = self.area(studio, (before, before + part.length()), VIDEO);
             before += part.length();
             area
         });
-        parts.collect()
+        clips.collect()
     }
 
-    fn grab_at(&self, studio: &Studio, point: NSPoint) -> (Grab, Selection) {
-        let edges = |area: NSRect| (area.origin.x, area.origin.x + area.size.width);
-        if point.y >= ZOOMS.0 {
-            let time = studio.cuts().to_recording(self.time_at(studio, point.x));
-            for (i, zoom, area) in self.zooms(studio) {
-                let (left, right) = edges(area);
-                if point.x >= left && point.x <= right {
-                    let grab = if point.x - left < EDGE {
-                        Grab::ZoomStart(i)
-                    } else if right - point.x < EDGE {
-                        Grab::ZoomEnd(i)
-                    } else {
-                        Grab::Zoom(i, time - zoom.start)
-                    };
-                    return (grab, Selection::Zoom(i));
-                }
+    /// Where ranges of the reel are seen, with their number. One can be in several clips.
+    fn pieces(
+        &self,
+        studio: &Studio,
+        ranges: impl Iterator<Item = (f64, f64)>,
+        row: (f64, f64),
+    ) -> Vec<(usize, NSRect)> {
+        let cuts = self.cuts(studio);
+        let mut areas = Vec::new();
+        for (i, (start, end)) in ranges.enumerate() {
+            let pieces = cuts.pieces(start, end).into_iter();
+            areas.extend(pieces.map(|piece| (i, self.area(studio, piece, row))));
+        }
+        areas
+    }
+
+    fn sounds(&self, studio: &Studio, scene: &Scene) -> Vec<(usize, NSRect)> {
+        let row = Self::rows(scene).1;
+        let sounds = scene.sounds.iter().enumerate();
+        sounds
+            .map(|(i, sound)| {
+                let range = (sound.start, sound.start + sound.length);
+                (i, self.area(studio, range, row))
+            })
+            .collect()
+    }
+
+    fn grab_at(&self, studio: &Studio, point: NSPoint, is_stretching: bool) -> (Grab, Selection) {
+        let scene = studio.scene();
+        let time = self.time(studio, point.x);
+        let moment = studio.cuts().to_recording(time);
+        let (notes, sounds) = Self::rows(&scene);
+        let is_in = |(top, height): (f64, f64)| (top..top + height).contains(&point.y);
+        // The last one is on top.
+        let hit = |areas: Vec<(usize, NSRect)>| {
+            let mut areas = areas.into_iter().rev();
+            areas.find(|(_, area)| (area.origin.x..=right(*area)).contains(&point.x))
+        };
+        let end = |area: NSRect, offset: f64| {
+            if point.x - area.origin.x < EDGE {
+                Hold::Start
+            } else if right(area) - point.x < EDGE {
+                Hold::End
+            } else {
+                Hold::Whole(offset)
             }
-        } else if point.y >= VIDEO.0 {
+        };
+        if is_in(ZOOMS) {
+            let ranges = scene.zooms.iter().map(|zoom| (zoom.start, zoom.end));
+            if let Some((i, area)) = hit(self.pieces(studio, ranges, ZOOMS)) {
+                let end = end(area, moment - scene.zooms[i].start);
+                return (Grab::Zoom(i, end), Selection::Zoom(i));
+            }
+        } else if is_in(notes) && !scene.notes.is_empty() {
+            let ranges = scene.notes.iter().map(|note| (note.start, note.end));
+            if let Some((i, area)) = hit(self.pieces(studio, ranges, notes)) {
+                let end = end(area, moment - scene.notes[i].start);
+                return (Grab::Note(i, end), Selection::Note(i));
+            }
+        } else if is_in(sounds) {
+            if let Some((i, area)) = hit(self.sounds(studio, &scene)) {
+                let end = end(area, time - scene.sounds[i].start);
+                return (Grab::Sound(i, end), Selection::Sound(i));
+            }
+        } else if point.y >= VIDEO.0 && point.y < ZOOMS.0 {
             let cuts = studio.cuts();
-            for (number, area) in self.parts(&cuts).into_iter().enumerate() {
-                let (left, right) = edges(area);
+            for (number, area) in self.clips(studio, &cuts).into_iter().enumerate() {
                 // The handles reach a bit over the ends of the video.
-                if point.x < left - EDGE || point.x > right + EDGE {
+                if point.x < area.origin.x - EDGE || point.x > right(area) + EDGE {
                     continue;
                 }
                 let part = cuts.parts()[number];
-                let near = |x: f64| (point.x - x).abs() < EDGE;
                 let selection = Selection::Part(number);
-                let grab = |is_start, moment| Grab::Part {
-                    number,
-                    is_start,
-                    moment,
-                    from: point.x,
-                };
-                if near(left) {
-                    return (grab(true, part.start), selection);
+                let near = |x: f64| (point.x - x).abs() < EDGE;
+                if near(right(area)) && is_stretching {
+                    return (Grab::Stretch(number), selection);
                 }
-                if near(right) {
-                    return (grab(false, part.end), selection);
+                for (is_start, x, moment) in [
+                    (true, area.origin.x, part.start),
+                    (false, right(area), part.end),
+                ] {
+                    if near(x) {
+                        let grab = Grab::Trim {
+                            number,
+                            is_start,
+                            moment,
+                        };
+                        return (grab, selection);
+                    }
                 }
-                if point.x > left && point.x < right {
-                    return (Grab::Time, selection);
+                if point.x > area.origin.x && point.x < right(area) {
+                    return (Grab::Move(number), selection);
                 }
             }
         }
         (Grab::Time, Selection::Nothing)
     }
 
+    fn press(&self, studio: &Studio, point: NSPoint, is_stretching: bool) {
+        let (grab, selection) = self.grab_at(studio, point, is_stretching);
+        let is_ruler = point.y < VIDEO.0;
+        let scale = self.scale(studio);
+        *self.ivars().drag.borrow_mut() = Some(Drag {
+            grab,
+            from: point.x,
+            trial: matches!(grab, Grab::Trim { .. } | Grab::Stretch(_)).then(|| studio.cuts()),
+            place: None,
+            scale,
+        });
+        // The ruler only moves the line, and what is selected stays.
+        if !is_ruler {
+            studio.select(selection);
+        }
+        if matches!(grab, Grab::Time | Grab::Move(_)) {
+            studio.go_to(self.time(studio, point.x));
+        }
+    }
+
+    fn pull(&self, studio: &Studio, x: f64) {
+        let Some(mut drag) = self.ivars().drag.borrow().clone() else {
+            return;
+        };
+        let time = self.time(studio, x);
+        let by = (x - drag.from) / drag.scale;
+        match drag.grab {
+            Grab::Time => studio.go_to(time),
+            Grab::Trim {
+                number,
+                is_start,
+                moment,
+            } => {
+                // From the clips as they were, or the edge would run away from the pointer.
+                let mut cuts = studio.cuts();
+                let speed = cuts.parts()[number].speed;
+                cuts.trim(number, is_start, moment + by * speed);
+                drag.trial = Some(cuts);
+            }
+            Grab::Stretch(number) => {
+                let mut cuts = studio.cuts();
+                let length = cuts.parts()[number].length();
+                cuts.stretch(number, length + by);
+                drag.trial = Some(cuts);
+            }
+            Grab::Move(number) => {
+                let is_far = drag.place.is_some() || (x - drag.from).abs() > SLACK;
+                if is_far {
+                    let clips = self.clips(studio, &studio.cuts());
+                    let place = clips.iter().position(|clip| x < clip.mid().x);
+                    let place = place.unwrap_or(clips.len());
+                    // Right before or after itself is where it already is.
+                    let is_new = place != number && place != number + 1;
+                    drag.place = Some(if is_new { place } else { number });
+                }
+            }
+            Grab::Zoom(i, end) => {
+                let cuts = studio.cuts();
+                let moment = cuts.to_recording(time);
+                let mut zooms = studio.zooms();
+                let (first, last) = cuts.source_of(zooms[i].start);
+                // Zooms never overlap, and stay in their video.
+                let before = i.checked_sub(1).map_or(0.0, |i| zooms[i].end);
+                let after = zooms.get(i + 1).map_or(f64::INFINITY, |next| next.start);
+                let room = (first.max(before), last.min(after));
+                let zoom = &mut zooms[i];
+                (zoom.start, zoom.end) = pull((zoom.start, zoom.end), end, moment, room);
+                studio.set_zooms(zooms);
+            }
+            Grab::Note(i, end) => {
+                let cuts = studio.cuts();
+                let moment = cuts.to_recording(time);
+                studio.change(|scene| {
+                    let note = &mut scene.notes[i];
+                    let room = cuts.source_of(note.start);
+                    (note.start, note.end) = pull((note.start, note.end), end, moment, room);
+                });
+            }
+            Grab::Sound(i, end) => {
+                let length = studio.length();
+                studio.change(|scene| {
+                    let sound = &mut scene.sounds[i];
+                    let old = sound.start;
+                    // It cannot start before its file does, nor go on after it.
+                    let first = old - sound.offset;
+                    let room = match end {
+                        Hold::Whole(_) => (0.0, f64::INFINITY),
+                        _ => (first.max(0.0), first + sound.whole),
+                    };
+                    let range = (old, old + sound.length);
+                    let (start, stop) = pull(range, end, time.min(length + sound.length), room);
+                    if end == Hold::Start {
+                        sound.offset += start - old;
+                    }
+                    (sound.start, sound.length) = (start, stop - start);
+                });
+            }
+        }
+        *self.ivars().drag.borrow_mut() = Some(drag);
+        self.setNeedsDisplay(true);
+    }
+
+    fn release(&self, studio: &Studio) {
+        let Some(drag) = self.ivars().drag.take() else {
+            return;
+        };
+        if let Some(cuts) = drag.trial {
+            studio.set_cuts(&cuts);
+        }
+        if let (Grab::Move(number), Some(place)) = (drag.grab, drag.place)
+            && place != number
+        {
+            let mut cuts = studio.cuts();
+            let number = cuts.shift(number, place);
+            studio.set_cuts(&cuts);
+            studio.select(Selection::Part(number));
+            studio.go_to(cuts.start(number));
+        }
+        self.show_changes(studio);
+    }
+
     fn draw_tracks(&self, studio: &Studio) {
+        let scene = studio.scene();
         let cuts = self.cuts(studio);
-        self.draw_ruler(cuts.length());
-        let recorded = studio.recorded();
-        let parts = self.parts(&cuts);
-        for (number, area) in parts.iter().enumerate() {
-            let part = cuts.parts()[number];
-            self.draw_part(*area, (part.start, part.end), recorded);
-            let is_selected = studio.selection() == Selection::Part(number);
-            if is_selected {
-                let inner = NSRect::new(
-                    NSPoint::new(area.origin.x + 1.0, area.origin.y + 1.0),
-                    NSSize::new((area.size.width - 2.0).max(1.0), area.size.height - 2.0),
-                );
-                accent().setStroke();
-                let edge = rounded(inner, 7.0);
-                edge.setLineWidth(2.0);
-                edge.stroke();
-            }
-            for x in [area.origin.x, area.origin.x + area.size.width - 3.0] {
-                let handle = NSRect::new(
-                    NSPoint::new(x, area.origin.y + 14.0),
-                    NSSize::new(3.0, area.size.height - 28.0),
-                );
-                grey(1.0).setFill();
-                rounded(handle, 1.5).fill();
-            }
-        }
-        let zooms = self.zooms(studio);
-        let row = self.area(0.0, 1.0, ZOOMS, 1.0);
-        NSColor::colorWithWhite_alpha(1.0, 0.04).setFill();
-        rounded(row, 7.0).fill();
+        self.draw_ruler(studio, cuts.length());
+        self.draw_clips(studio, &cuts);
+
+        let ranges = scene.zooms.iter().map(|zoom| (zoom.start, zoom.end));
+        let zooms = self.pieces(studio, ranges, ZOOMS);
+        self.draw_row(ZOOMS);
         if zooms.is_empty() {
-            let hint = "No zooms yet. Add one, or let the wand find your clicks.";
+            let hint = t("No zooms yet. Add one, or let the wand find your clicks.");
             let at = NSPoint::new(SIDE + 12.0, ZOOMS.0 + 7.0);
-            text(hint, at, 11.0, &grey(0.45));
+            text(hint, at, 11.0, &grey(0.5));
         }
-        for (i, zoom, area) in zooms {
+        for (i, area) in zooms {
+            let name = format!("{:.1}×", scene.zooms[i].level);
             let is_selected = studio.selection() == Selection::Zoom(i);
-            let color = accent();
-            let color = if is_selected {
-                color
-            } else {
-                color.colorWithAlphaComponent(0.55)
-            };
-            color.setFill();
-            rounded(area, 7.0).fill();
-            if area.size.width > 52.0 {
-                let at = NSPoint::new(area.origin.x + 12.0, ZOOMS.0 + 7.0);
-                text(&format!("{:.1}×", zoom.level), at, 11.0, &grey(1.0));
+            self.draw_block(area, &name, &accent(), is_selected);
+        }
+        let (notes_row, sounds_row) = Self::rows(&scene);
+        if !scene.notes.is_empty() {
+            self.draw_row(notes_row);
+            let ranges = scene.notes.iter().map(|note| (note.start, note.end));
+            for (i, area) in self.pieces(studio, ranges, notes_row) {
+                let is_selected = studio.selection() == Selection::Note(i);
+                self.draw_block(area, &scene.notes[i].text, &purple(), is_selected);
+            }
+        }
+        if !scene.sounds.is_empty() {
+            self.draw_row(sounds_row);
+            for (i, area) in self.sounds(studio, &scene) {
+                let is_selected = studio.selection() == Selection::Sound(i);
+                let sound = &scene.sounds[i];
+                let name = sound.path.file_stem().unwrap_or_default();
+                self.draw_block(area, &name.to_string_lossy(), &green(), is_selected);
+                let part = sound.offset / sound.whole;
+                self.draw_wave(area, &sound.path, (part, sound.length / sound.whole));
             }
         }
     }
 
-    fn draw_ruler(&self, length: f64) {
+    fn draw_row(&self, (top, height): (f64, f64)) {
+        let area = NSRect::new(NSPoint::new(SIDE, top), NSSize::new(self.width(), height));
+        grey(0.12).setFill();
+        rounded(area, 7.0).fill();
+    }
+
+    /// A zoom, a text or a sound.
+    fn draw_block(&self, area: NSRect, name: &str, color: &NSColor, is_selected: bool) {
+        let color = if is_selected {
+            color.colorWithAlphaComponent(1.0)
+        } else {
+            color.colorWithAlphaComponent(0.8)
+        };
+        NSGraphicsContext::saveGraphicsState_class();
+        color.setFill();
+        let shape = rounded(area, 7.0);
+        shape.fill();
+        shape.addClip();
+        if area.size.width > 30.0 {
+            // Stays readable while the start is scrolled away.
+            let x = area.origin.x.max(0.0) + 12.0;
+            text(name, NSPoint::new(x, area.origin.y + 7.0), 11.0, &white());
+        }
+        NSGraphicsContext::restoreGraphicsState_class();
+        if is_selected {
+            self.draw_edge(area);
+        }
+    }
+
+    fn draw_edge(&self, area: NSRect) {
+        let inner = NSRect::new(
+            NSPoint::new(area.origin.x + 1.0, area.origin.y + 1.0),
+            NSSize::new((area.size.width - 2.0).max(1.0), area.size.height - 2.0),
+        );
+        accent().setStroke();
+        let edge = rounded(inner, 7.0);
+        edge.setLineWidth(2.0);
+        edge.stroke();
+    }
+
+    /// How loud a sound is, for the part of its file that starts at `from` and is `long`.
+    fn draw_wave(&self, area: NSRect, sound: &Path, (from, long): (f64, f64)) {
+        const STEP: f64 = 3.0;
+        let waves = self.ivars().waves.borrow();
+        let Some(wave) = waves.get(sound).filter(|wave| !wave.is_empty()) else {
+            return;
+        };
+        white().colorWithAlphaComponent(0.55).setFill();
+        let first = area.origin.x.max(0.0);
+        let last = right(area).min(self.bounds().size.width);
+        let mut x = first;
+        while x < last - 2.0 {
+            let part = from + (x - area.origin.x) / area.size.width * long;
+            let loud = wave[((part * wave.len() as f64) as usize).min(wave.len() - 1)];
+            let height = f64::from(loud) * (area.size.height - 14.0);
+            // From the bottom, below the name.
+            let y = area.origin.y + area.size.height - 3.0 - height;
+            NSRectFill(NSRect::new(
+                NSPoint::new(x, y),
+                NSSize::new(STEP - 1.0, height),
+            ));
+            x += STEP;
+        }
+    }
+
+    fn draw_clips(&self, studio: &Studio, cuts: &Cuts) {
+        let drag = self.ivars().drag.borrow().clone();
+        let place = drag.as_ref().and_then(|drag| drag.place);
+        let clips = self.clips(studio, cuts);
+        for (number, area) in clips.iter().enumerate() {
+            let part = cuts.parts()[number];
+            let is_moving =
+                place.is_some() && drag.as_ref().map(|d| d.grab) == Some(Grab::Move(number));
+            self.draw_clip(studio, *area, (part.start, part.end));
+            if is_moving {
+                grey(0.07).colorWithAlphaComponent(0.6).setFill();
+                rounded(*area, 8.0).fill();
+            }
+            if studio.selection() == Selection::Part(number) {
+                self.draw_edge(*area);
+            }
+            for x in [area.origin.x, right(*area) - 3.0] {
+                let handle = NSRect::new(
+                    NSPoint::new(x, area.origin.y + 14.0),
+                    NSSize::new(3.0, area.size.height - 28.0),
+                );
+                white().setFill();
+                rounded(handle, 1.5).fill();
+            }
+            self.draw_badges(*area, part.speed, part.volume == 0.0);
+        }
+        if let (Some(place), Some(Grab::Move(number))) = (place, drag.map(|drag| drag.grab))
+            && place != number
+        {
+            let x = clips.get(place).map(|clip| clip.origin.x);
+            let x = x.or_else(|| clips.last().map(|clip| right(*clip)));
+            accent().setFill();
+            let mark = NSRect::new(
+                NSPoint::new(x.unwrap_or(SIDE) - 2.0, VIDEO.0 - 4.0),
+                NSSize::new(4.0, VIDEO.1 + 8.0),
+            );
+            rounded(mark, 2.0).fill();
+        }
+    }
+
+    /// Shows that a clip is faster, slower or silent.
+    fn draw_badges(&self, area: NSRect, speed: f64, is_silent: bool) {
+        let mut name = String::new();
+        if speed != 1.0 {
+            name = speed_name(speed);
+        }
+        let width = name.chars().count() as f64 * 7.5 + if is_silent { 20.0 } else { 0.0 } + 14.0;
+        if (name.is_empty() && !is_silent) || area.size.width < width + 12.0 {
+            return;
+        }
+        let left = area.origin.x.max(0.0);
+        let shown = right(area).min(self.bounds().size.width) - left;
+        let badge = NSRect::new(
+            NSPoint::new(
+                left + (shown - width) / 2.0,
+                area.origin.y + (area.size.height - 22.0) / 2.0,
+            ),
+            NSSize::new(width, 22.0),
+        );
+        NSColor::colorWithWhite_alpha(0.0, 0.7).setFill();
+        rounded(badge, 7.0).fill();
+        let mut x = badge.origin.x + 8.0;
+        if is_silent {
+            let icon = small_symbol("speaker.slash.fill");
+            let icon = icon.imageWithSymbolConfiguration(
+                &NSImageSymbolConfiguration::configurationWithHierarchicalColor(&white()),
+            );
+            if let Some(icon) = icon {
+                let at = NSRect::new(
+                    NSPoint::new(x, badge.origin.y + 4.0),
+                    NSSize::new(16.0, 14.0),
+                );
+                draw_upright(&icon, at);
+            }
+            x += 20.0;
+        }
+        text(&name, NSPoint::new(x, badge.origin.y + 4.0), 12.0, &white());
+    }
+
+    fn draw_ruler(&self, studio: &Studio, length: f64) {
         // About one label for every 90 points.
         let steps = [
-            0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0,
+            0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0,
         ];
-        let room = length * 90.0 / self.width();
+        let room = 90.0 / self.scale(studio);
         let step = steps.into_iter().find(|step| *step >= room);
         let step = step.unwrap_or(3600.0);
-        let mut time = 0.0;
-        while time <= length {
-            let x = self.area(time, time, VIDEO, length).origin.x;
-            if x > self.bounds().size.width - 40.0 {
+        // Only what can be seen, which matters when it is zoomed in.
+        let mut number = (self.ivars().offset.get() / step).floor() as u64;
+        loop {
+            let time = number as f64 * step;
+            let x = self.x(studio, time);
+            if time > length || x > self.bounds().size.width - 40.0 {
                 // There is no room for the label.
                 break;
             }
@@ -394,25 +844,28 @@ impl Tracks {
             } else {
                 clock(time as u64)
             };
-            text(&label, NSPoint::new(x + 4.0, 5.0), 10.0, &grey(0.45));
-            grey(0.25).setFill();
+            text(&label, NSPoint::new(x + 4.0, 5.0), 10.0, &grey(0.5));
+            grey(0.3).setFill();
             NSRectFill(NSRect::new(NSPoint::new(x, 8.0), NSSize::new(1.0, 8.0)));
-            time += step;
+            number += 1;
         }
     }
 
-    /// Pictures of the video from `start` to `end`, next to each other.
-    fn draw_part(&self, area: NSRect, (start, end): (f64, f64), recorded: f64) {
+    /// Pictures of a clip from `start` to `end` on the reel, next to each other.
+    fn draw_clip(&self, studio: &Studio, area: NSRect, (start, end): (f64, f64)) {
+        let (source, first, long) = studio.source_at(start);
         NSGraphicsContext::saveGraphicsState_class();
-        // A gap to the next part.
+        // A gap to the next clip.
         let inner = NSRect::new(
             area.origin,
             NSSize::new((area.size.width - 2.0).max(1.0), area.size.height),
         );
         rounded(inner, 8.0).addClip();
-        grey(0.16).setFill();
+        grey(0.2).setFill();
         NSRectFill(area);
         let pictures = self.ivars().pictures.borrow();
+        let empty = Vec::new();
+        let pictures = pictures.get(source).unwrap_or(&empty);
         let shape = pictures
             .iter()
             .flatten()
@@ -421,57 +874,70 @@ impl Tracks {
         if let Some(shape) = shape {
             let height = area.size.height;
             let width = (height * shape.width / shape.height).max(8.0);
-            let mut x = area.origin.x;
-            while x < area.origin.x + area.size.width {
+            let hidden = ((-area.origin.x).max(0.0) / width).floor();
+            let mut x = area.origin.x + hidden * width;
+            let last = right(area).min(self.bounds().size.width);
+            while x < last {
                 let part = (x + width / 2.0 - area.origin.x) / area.size.width;
-                let moment = start + (end - start) * part.min(1.0);
-                let number = (moment / recorded * PICTURES as f64) as usize;
+                let moment = start + (end - start) * part.min(1.0) - first;
+                let number = (moment / long * PICTURES as f64) as usize;
                 let place = NSRect::new(NSPoint::new(x, area.origin.y), NSSize::new(width, height));
                 if let Some(Some(picture)) = pictures.get(number.min(PICTURES - 1)) {
-                    // SAFETY: no hints, which are optional.
-                    unsafe {
-                        picture.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
-                            place,
-                            NSRect::ZERO,
-                            NSCompositingOperation::SourceOver,
-                            1.0,
-                            true,
-                            None,
-                        );
-                    }
+                    draw_upright(picture, place);
                 }
                 x += width;
             }
         }
         NSGraphicsContext::restoreGraphicsState_class();
     }
+
+    /// Makes room for all rows. Says whether that has changed.
+    pub fn fit(&self, scene: &Scene) -> bool {
+        let height = Self::height_for(scene);
+        let Some(constraint) = self.ivars().height.get() else {
+            return false;
+        };
+        let is_new = constraint.constant() != height;
+        constraint.setConstant(height);
+        is_new
+    }
+}
+
+/// Draws a picture the right way up in a view whose top is 0.
+fn draw_upright(picture: &NSImage, area: NSRect) {
+    // SAFETY: no hints, which are optional.
+    unsafe {
+        picture.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
+            area,
+            NSRect::ZERO,
+            NSCompositingOperation::SourceOver,
+            1.0,
+            true,
+            None,
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use editor::scene::Focus;
-
     use super::*;
 
     #[test]
-    fn a_dragged_zoom_stays_between_its_neighbors() {
-        let zoom = |start, end| Zoom {
-            start,
-            end,
-            level: 2.0,
-            focus: Focus::Pointer,
-        };
-        let after = |grab, time| {
-            let mut zooms = [zoom(1.0, 2.0), zoom(4.0, 6.0), zoom(8.0, 9.0)];
-            drag(&mut zooms, grab, time, 10.0);
-            (zooms[1].start, zooms[1].end, zooms[2].start, zooms[2].end)
-        };
-        assert_eq!(after(Grab::Zoom(1, 1.0), 6.0), (5.0, 7.0, 8.0, 9.0));
-        assert_eq!(after(Grab::Zoom(1, 0.0), 0.0), (2.0, 4.0, 8.0, 9.0));
-        assert_eq!(after(Grab::Zoom(1, 0.0), 99.0), (6.0, 8.0, 8.0, 9.0));
-        assert_eq!(after(Grab::Zoom(2, 0.0), 99.0), (4.0, 6.0, 9.0, 10.0));
-        assert_eq!(after(Grab::ZoomStart(1), 5.9), (5.5, 6.0, 8.0, 9.0));
-        assert_eq!(after(Grab::ZoomEnd(1), 9.0), (4.0, 8.0, 8.0, 9.0));
-        assert_eq!(after(Grab::ZoomEnd(1), 0.0), (4.0, 4.5, 8.0, 9.0));
+    fn a_dragged_range_stays_where_it_may_be() {
+        let range = (4.0, 6.0);
+        let room = (2.0, 8.0);
+        assert_eq!(pull(range, Hold::Whole(1.0), 6.0, room), (5.0, 7.0));
+        assert_eq!(pull(range, Hold::Whole(0.0), 0.0, room), (2.0, 4.0));
+        assert_eq!(pull(range, Hold::Whole(0.0), 99.0, room), (6.0, 8.0));
+        assert_eq!(pull(range, Hold::Start, 5.9, room), (5.5, 6.0));
+        assert_eq!(pull(range, Hold::End, 9.0, room), (4.0, 8.0));
+        assert_eq!(pull(range, Hold::End, 0.0, room), (4.0, 4.5));
+    }
+
+    #[test]
+    fn speeds_are_short() {
+        assert_eq!(speed_name(2.0), "2×");
+        assert_eq!(speed_name(8.75), "8.75×");
+        assert_eq!(speed_name(0.5), "0.5×");
     }
 }

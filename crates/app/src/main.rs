@@ -12,13 +12,17 @@ mod crop;
 mod export;
 mod home;
 mod hotkey;
+mod lang;
 mod library;
 mod look;
 mod panel;
 mod panels;
 mod rail;
 mod settings;
+mod shortcuts;
+mod stage;
 mod studio;
+mod theme;
 mod tracks;
 mod widgets;
 
@@ -27,13 +31,14 @@ use std::path::Path;
 use objc2::MainThreadMarker;
 use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{NSAlert, NSApplication, NSApplicationActivationPolicy};
-use objc2_foundation::{NSString, ns_string};
+use objc2_foundation::NSString;
 
 fn main() {
     let mtm = MainThreadMarker::new().expect("main runs on the main thread");
     let application = NSApplication::sharedApplication(mtm);
     // In the menu bar only, without a Dock icon, until a window opens.
     application.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    theme::apply(&application);
     let mut arguments = std::env::args_os().skip(1);
     if arguments
         .next()
@@ -56,7 +61,8 @@ fn edit(video: &Path, application: &NSApplication, mtm: MainThreadMarker) {
         }
         Err(reason) => {
             let alert = NSAlert::new(mtm);
-            alert.setMessageText(ns_string!("The recording cannot be edited"));
+            let title = lang::t("The recording cannot be edited");
+            alert.setMessageText(&NSString::from_str(title));
             alert.setInformativeText(&NSString::from_str(&controller::sentence(&reason)));
             application.activate();
             alert.runModal();

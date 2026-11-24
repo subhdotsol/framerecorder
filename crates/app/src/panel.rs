@@ -10,6 +10,8 @@ use objc2_foundation::{
 };
 
 use crate::controller::State;
+use crate::lang::{fill, t};
+use crate::theme;
 
 const MARGIN: f64 = 9.0;
 const SPACING: f64 = 14.0;
@@ -115,7 +117,7 @@ fn record_image(is_stop: bool) -> Retained<NSImage> {
             NSBezierPath::bezierPathWithOvalInRect(middle(rect, 0.4)).fill();
         }
     });
-    let name = if is_stop { "Stop" } else { "Record" };
+    let name = if is_stop { t("Stop") } else { t("Record") };
     image.setAccessibilityDescription(Some(&NSString::from_str(name)));
     image
 }
@@ -147,7 +149,7 @@ fn countdown_image(seconds: u64) -> Retained<NSImage> {
         }
     });
     image.setTemplate(true);
-    let text = format!("Countdown {seconds}");
+    let text = fill(t("Countdown {}"), &[&seconds.to_string()]);
     image.setAccessibilityDescription(Some(&NSString::from_str(&text)));
     image
 }
@@ -228,14 +230,14 @@ impl Panel {
         let weight = unsafe { NSFontWeightMedium };
 
         let close = icon(
-            &symbol("xmark", "Hide controls"),
-            "Hide controls. They stay in the menu bar.",
+            &symbol("xmark", t("Hide controls")),
+            t("Hide controls. They stay in the menu bar."),
             sel!(toggleControls:),
         );
         close.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
         let source =
             NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), NSRect::ZERO, false);
-        source.setToolTip(Some(ns_string!("What to record")));
+        source.setToolTip(Some(&NSString::from_str(t("What to record"))));
         // SAFETY: see above.
         unsafe {
             source.setTarget(Some(target));
@@ -254,63 +256,64 @@ impl Panel {
             .constraintLessThanOrEqualToConstant(SOURCE_WIDTH)
             .setActive(true);
         let microphone = icon(
-            &icon_symbol("mic.fill", "Microphone"),
-            "Microphone",
+            &icon_symbol("mic.fill", t("Microphone")),
+            t("Microphone"),
             sel!(showMicrophones:),
         );
         let audio = icon(
-            &icon_symbol("speaker.wave.2.fill", "System audio"),
-            "Record the sound of the Mac",
+            &icon_symbol("speaker.wave.2.fill", t("System audio")),
+            t("Record the sound of the Mac"),
             sel!(toggleAudio:),
         );
         let camera = icon(
-            &icon_symbol("video.fill", "Camera"),
-            "Camera",
+            &icon_symbol("video.fill", t("Camera")),
+            t("Camera"),
             sel!(showCameras:),
         );
-        let countdown = icon(&countdown_image(0), "Countdown", sel!(showCountdowns:));
+        let countdown = icon(&countdown_image(0), t("Countdown"), sel!(showCountdowns:));
         let home = icon(
-            &icon_symbol("house.fill", "Library"),
-            "Library",
+            &icon_symbol("house.fill", t("Library")),
+            t("Library"),
             sel!(showRecordings:),
         );
         home.setContentTintColor(Some(&NSColor::labelColor()));
         let options = icon(
-            &icon_symbol("ellipsis.circle", "Options"),
-            "Options",
+            &icon_symbol("ellipsis.circle", t("Options")),
+            t("Options"),
             sel!(showOptions:),
         );
         options.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
-        let record = icon(&record_image(false), "Record", sel!(toggleRecording:));
+        let record = icon(&record_image(false), t("Record"), sel!(toggleRecording:));
 
         let time = NSTextField::labelWithString(ns_string!("0:00"), mtm);
         time.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
             15.0, weight,
         )));
         let pause = icon(
-            &icon_symbol("pause.fill", "Pause"),
-            "Pause",
+            &icon_symbol("pause.fill", t("Pause")),
+            t("Pause"),
             sel!(togglePause:),
         );
         let resume = icon(
-            &icon_symbol("play.fill", "Resume"),
-            "Resume",
+            &icon_symbol("play.fill", t("Resume")),
+            t("Resume"),
             sel!(togglePause:),
         );
         let discard = icon(
-            &icon_symbol("trash", "Discard"),
-            "Stop and move this recording to the Trash",
+            &icon_symbol("trash", t("Discard")),
+            t("Stop and move this recording to the Trash"),
             sel!(discardRecording:),
         );
-        let cancel = button("Cancel", None, sel!(stopRecording:));
-        let stop = icon(&record_image(true), "Stop", sel!(stopRecording:));
+        let cancel = button(t("Cancel"), None, sel!(stopRecording:));
+        let stop = icon(&record_image(true), t("Stop"), sel!(stopRecording:));
 
-        let ask = NSTextField::labelWithString(ns_string!("Allow screen recording to start."), mtm);
-        let settings = button("Open Settings", None, sel!(openSettings:));
-        let reopen = button("Reopen", None, sel!(reopen:));
-        reopen.setToolTip(Some(ns_string!(
-            "macOS applies the permission after the app starts again"
-        )));
+        let ask = NSString::from_str(t("Allow screen recording to start."));
+        let ask = NSTextField::labelWithString(&ask, mtm);
+        let settings = button(t("Open Settings"), None, sel!(openSettings:));
+        let reopen = button(t("Reopen"), None, sel!(reopen:));
+        reopen.setToolTip(Some(&NSString::from_str(t(
+            "macOS applies the permission after the app starts again",
+        ))));
         let permission = stack(&[&ask, &settings, &reopen], row, mtm);
 
         let (first, second) = (divider(mtm), divider(mtm));
@@ -359,8 +362,8 @@ impl Panel {
             NSLayoutPriorityRequired,
             NSLayoutConstraintOrientation::Horizontal,
         );
-        let edit = button("Edit", None, sel!(editLast:));
-        let show_all = button("Library", None, sel!(showRecordings:));
+        let edit = button(t("Edit"), None, sel!(editLast:));
+        let show_all = button(t("Library"), None, sel!(showRecordings:));
         let message_row = stack(&[&message, &edit, &show_all], row, mtm);
         message_row.setEdgeInsets(inset(MARGIN));
 
@@ -403,10 +406,7 @@ impl Panel {
         );
         window.setTitle(ns_string!("Frame Recorder"));
         // Dark over every background, like the controls of a video.
-        // SAFETY: a constant.
-        window.setAppearance(
-            NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref(),
-        );
+        window.setAppearance(theme::dark().as_deref());
         window.setOpaque(false);
         window.setBackgroundColor(Some(&NSColor::clearColor()));
         window.setHasShadow(true);
@@ -483,6 +483,18 @@ impl Panel {
         }
     }
 
+    /// Takes the place of `old`, which goes away.
+    pub fn replace(&self, old: &Self) {
+        let (area, size) = (old.window.frame(), self.window.frame().size);
+        let x = area.mid().x - size.width / 2.0;
+        self.window
+            .setFrameOrigin(NSPoint::new(x.round(), area.origin.y));
+        if old.is_visible() {
+            self.show();
+        }
+        old.hide();
+    }
+
     /// Whether some screen shows the controls. Not so after their screen was disconnected.
     pub fn is_on_screen(&self) -> bool {
         self.window.screen().is_some()
@@ -514,11 +526,13 @@ impl Panel {
         self.time.setHidden(view.state == State::Idle);
         match view.state {
             State::Countdown(seconds) => {
-                let text = format!("Recording in {seconds}");
+                let text = fill(t("Recording in {}"), &[&seconds.to_string()]);
                 self.time.setStringValue(&NSString::from_str(&text));
             }
-            State::Starting => self.time.setStringValue(ns_string!("Starting…")),
-            State::Saving => self.time.setStringValue(ns_string!("Saving…")),
+            State::Starting => self
+                .time
+                .setStringValue(&NSString::from_str(t("Starting…"))),
+            State::Saving => self.time.setStringValue(&NSString::from_str(t("Saving…"))),
             _ => self.set_time(view.seconds),
         }
         let color = if view.state == State::Paused {
@@ -528,35 +542,32 @@ impl Panel {
         };
         self.time.setTextColor(Some(&color));
 
-        for (button, is_on, what, on, off) in [
+        for (button, is_on, on, off) in [
             (
                 &self.microphone,
                 view.microphone,
-                "Microphone",
-                "mic.fill",
-                "mic.slash.fill",
+                ("mic.fill", t("Microphone on")),
+                ("mic.slash.fill", t("Microphone off")),
             ),
             (
                 &self.audio,
                 view.system_audio,
-                "System audio",
-                "speaker.wave.2.fill",
-                "speaker.slash.fill",
+                ("speaker.wave.2.fill", t("System audio on")),
+                ("speaker.slash.fill", t("System audio off")),
             ),
             (
                 &self.camera,
                 view.camera,
-                "Camera",
-                "video.fill",
-                "video.slash.fill",
+                ("video.fill", t("Camera on")),
+                ("video.slash.fill", t("Camera off")),
             ),
         ] {
-            let (name, state, color) = if is_on {
-                (on, "on", NSColor::controlAccentColor())
+            let ((name, state), color) = if is_on {
+                (on, NSColor::controlAccentColor())
             } else {
-                (off, "off", NSColor::secondaryLabelColor())
+                (off, NSColor::secondaryLabelColor())
             };
-            button.setImage(Some(&icon_symbol(name, &format!("{what} {state}"))));
+            button.setImage(Some(&icon_symbol(name, state)));
             button.setContentTintColor(Some(&color));
         }
 
