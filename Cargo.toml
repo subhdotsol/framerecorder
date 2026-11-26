@@ -10,3 +10,7 @@ edition = "2024"
 license = "MIT"
 repository = "https://github.com/subhdotsol/framerecorder"
 publish = false
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

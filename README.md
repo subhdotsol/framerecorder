@@ -19,12 +19,12 @@ The application is being developed with the following capabilities in mind:
 - **Facecam:** Record the camera next to the screen, and move, resize or hide it afterwards.
 - **Hardware Encoding:** Leverage Apple's native media frameworks for efficient video encoding.
 - **Recording Management:** Save and manage recordings locally.
-- **Video Editing:** Trim, split, crop and undo. The recording itself is never changed.
-- **Timeline Editing:** A film strip of the recording, with its parts and zooms.
+- **Video Editing:** Trim, split, crop, speed up, slow down, repeat and undo. The recording itself is never changed.
+- **Timeline Editing:** Put clips in any order, add other videos, music and texts, and zoom in on the timeline.
 - **Visual Effects:** Automatic zooms to clicks, backgrounds, a smooth pointer in any size, and annotations.
 - **Captions:** Made from speech on your Mac, without uploading anything or downloading a model. Ten styles, with the spoken word highlighted, and SRT files.
 - **Export:** MP4 with H.264 or HEVC up to 4K, or GIF, at the frame rate you choose.
-- **Shortcut:** Start and stop with ⌥⌘R in every app, if you turn it on in the settings.
+- **Settings:** 13 languages, light and dark, how zooms move, and keyboard shortcuts of your own. One starts and stops a recording in every app.
 - **Local-First:** Recordings and project data remain on your device.
 - **No Account Required:** No registration or cloud account needed.
 

@@ -4,7 +4,8 @@
 # Set SIGN to a code signing identity to sign with it.
 set -e
 cd "$(dirname "$0")/.."
-cargo build --release
+# Another folder may be set for builds, and this one could then hold an older app.
+CARGO_TARGET_DIR="$PWD/target" cargo build --release
 app="target/Frame Recorder.app"
 id=$(plutil -extract CFBundleIdentifier raw crates/app/Info.plist)
 rm -rf "$app"
