@@ -39,6 +39,8 @@ pub enum Command {
     Start(Request),
     Pause,
     Resume,
+    /// Remembers this moment for a zoom.
+    MarkZoom,
     /// Saves the recording, or cancels the countdown.
     Stop,
     /// Moves the recording to the Trash.
@@ -128,6 +130,7 @@ impl<F: Fn(Event)> Controller<F> {
                 Ok(Command::Start(request)) => self.request(request),
                 Ok(Command::Pause) => self.set_paused(true),
                 Ok(Command::Resume) => self.set_paused(false),
+                Ok(Command::MarkZoom) => self.mark_zoom(),
                 Ok(Command::Stop) => self.stop(),
                 Ok(Command::Discard) => self.discard(),
                 Ok(Command::Recover) => self.recover(),
@@ -186,6 +189,12 @@ impl<F: Fn(Event)> Controller<F> {
             State::Recording
         };
         (self.send)(Event::State(state));
+    }
+
+    fn mark_zoom(&self) {
+        if let Some(active) = &self.recording {
+            active.recording.mark_zoom();
+        }
     }
 
     /// Runs once a second.

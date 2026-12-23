@@ -5,7 +5,7 @@ use std::io;
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -113,6 +113,8 @@ pub(crate) struct Shared {
     /// When the microphone last sent sound, and whether we gave up on it.
     last_microphone: AtomicI64,
     microphone_lost: AtomicBool,
+    /// How many places the user has marked for a zoom.
+    pub marks: AtomicU32,
     /// Why macOS ended the current stream.
     stream_error: Mutex<Option<SCError>>,
     stop: AtomicBool,
@@ -236,6 +238,7 @@ impl Recording {
             last_frame: AtomicI64::new(now()),
             last_microphone: AtomicI64::new(now()),
             microphone_lost: AtomicBool::new(false),
+            marks: AtomicU32::new(0),
             stream_error: Mutex::default(),
             stop: AtomicBool::new(false),
         });
@@ -291,6 +294,11 @@ impl Recording {
 
     pub fn resume(&self) {
         self.shared.timeline.resume();
+    }
+
+    /// Remembers this moment and the place of the pointer, for a zoom.
+    pub fn mark_zoom(&self) {
+        self.shared.marks.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn is_paused(&self) -> bool {

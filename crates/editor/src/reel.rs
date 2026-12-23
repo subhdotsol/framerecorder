@@ -10,6 +10,30 @@ use crate::scene::Extra;
 
 /// The facecam of a recording, next to its video.
 const FACECAM: &str = "camera.mov";
+/// The sounds of a recording on their own. They are only there if there are two.
+const MICROPHONE: &str = "mic.m4a";
+const SYSTEM: &str = "system.m4a";
+
+#[derive(Clone, Debug)]
+pub struct Facecam {
+    pub path: PathBuf,
+    pub(crate) stored: Stored,
+}
+
+impl Facecam {
+    /// Nothing for a file that is missing or cannot be played.
+    fn open(path: PathBuf) -> Option<Self> {
+        let stored = path.exists().then(|| Stored::of(&path).ok())??;
+        Some(Self { path, stored })
+    }
+}
+
+/// The two sounds of a recording.
+#[derive(Clone, Debug)]
+pub struct Sounds {
+    pub microphone: PathBuf,
+    pub system: PathBuf,
+}
 
 #[derive(Clone, Debug)]
 pub struct Source {
@@ -18,7 +42,8 @@ pub struct Source {
     pub start: f64,
     pub length: f64,
     pub(crate) stored: Stored,
-    pub facecam: Option<PathBuf>,
+    pub facecam: Option<Facecam>,
+    pub sounds: Option<Sounds>,
 }
 
 impl Source {
@@ -32,7 +57,8 @@ impl Source {
 pub struct Reel(Vec<Source>);
 
 impl Reel {
-    pub fn open(video: &Path, extras: &[Extra]) -> Result<Self, Reason> {
+    /// `facecam` replaces what the camera recorded, if there is one.
+    pub fn open(video: &Path, extras: &[Extra], facecam: Option<&Path>) -> Result<Self, Reason> {
         let length = media::video_length(video).ok_or("the recording cannot be played")?;
         let mut sources: Vec<Source> = Vec::new();
         let first = Extra {
@@ -45,13 +71,21 @@ impl Reel {
                 let name = extra.path.file_name().unwrap_or_default().to_string_lossy();
                 format!("the video {name} is missing or cannot be played")
             })?;
-            let facecam = extra.path.with_extension(FACECAM);
+            let own = || extra.path.with_extension(FACECAM);
+            let facecam = facecam.filter(|_| sources.is_empty());
+            let facecam = Facecam::open(facecam.map_or_else(own, Path::to_path_buf));
+            let sounds = Sounds {
+                microphone: extra.path.with_extension(MICROPHONE),
+                system: extra.path.with_extension(SYSTEM),
+            };
+            let has_sounds = sounds.microphone.exists() && sounds.system.exists();
             sources.push(Source {
                 path: extra.path.clone(),
                 start,
                 length: extra.length,
                 stored,
-                facecam: facecam.exists().then_some(facecam),
+                facecam,
+                sounds: has_sounds.then_some(sounds),
             });
             start += extra.length;
         }

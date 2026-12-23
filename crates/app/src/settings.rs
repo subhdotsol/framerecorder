@@ -4,6 +4,7 @@
 use std::cell::{Cell, OnceCell, RefCell};
 
 use capture::{Permission, Sense};
+use editor::scene::Pace;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, NSObjectProtocol, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -19,11 +20,12 @@ use objc2_quartz_core::{
 use crate::app::{self, App};
 use crate::controller::sentence;
 use crate::home::{color_view, fade, grey, label, pin};
+use crate::hotkey::HotKey;
 use crate::lang::{LANGUAGE, LANGUAGES, fill, later, t};
 use crate::library;
 use crate::look;
 use crate::rail::{self, Rail};
-use crate::shortcuts::{self, Keys, Owner, Refusal, StartStop, describe};
+use crate::shortcuts::{self, Global, GlobalKeys, Keys, Owner, Refusal, describe};
 use crate::theme::{self, APPEARANCE, DARK, LIGHT, accent, color_layer, white};
 use crate::widgets::{mark, scrolling, spacer, stack, text_button};
 
@@ -46,8 +48,6 @@ pub const FORMAT: &str = "videoFormat";
 pub const H264: &str = "h264";
 /// How zooms move, as text. The first one is the standard.
 pub const MOTION: &str = "motionPreset";
-pub const FOCUSED: &str = "focused";
-pub const CINEMATIC: &str = "cinematic";
 
 const WIDTH: f64 = 500.0;
 const PADDING: f64 = 16.0;
@@ -138,19 +138,56 @@ const APPEARANCES: [(&str, Option<&str>); 3] = [
     (later("System"), None),
 ];
 
-/// How zooms can move: the name, what it is like, and the setting.
-const MOTIONS: [(&str, &str, &str); 2] = [
-    (
-        later("Focused"),
-        later("Quick zooms that get to the point"),
-        FOCUSED,
-    ),
-    (
-        later("Cinematic"),
-        later("Slow and gentle, like a film"),
-        CINEMATIC,
-    ),
+/// How zooms can move.
+pub struct Motion {
+    pub pace: Pace,
+    pub name: &'static str,
+    text: &'static str,
+    /// The setting.
+    value: &'static str,
+}
+
+/// The first one is the standard.
+pub const MOTIONS: [Motion; 5] = [
+    Motion {
+        pace: Pace::Focused,
+        name: later("Focused"),
+        text: later("Quick zooms that get to the point"),
+        value: "focused",
+    },
+    Motion {
+        pace: Pace::Cinematic,
+        name: later("Cinematic"),
+        text: later("Slow and gentle, like a film"),
+        value: "cinematic",
+    },
+    Motion {
+        pace: Pace::Snappy,
+        name: later("Snappy"),
+        text: later("There at once"),
+        value: "snappy",
+    },
+    Motion {
+        pace: Pace::Floating,
+        name: later("Floating"),
+        text: later("Starts as softly as it stops"),
+        value: "floating",
+    },
+    Motion {
+        pace: Pace::Steady,
+        name: later("Steady"),
+        text: later("At the same speed all the way"),
+        value: "steady",
+    },
 ];
+
+/// How zooms in new recordings move.
+pub fn motion() -> &'static Motion {
+    let value = app::text_setting(MOTION);
+    let mut motions = MOTIONS.iter();
+    let known = motions.find(|motion| value.as_deref() == Some(motion.value));
+    known.unwrap_or(&MOTIONS[0])
+}
 
 const PRIVACY: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_";
 /// Name, what it is for, and its page in System Settings.
@@ -326,7 +363,8 @@ define_class!(
                     self.stop_waiting();
                     if app::with(App::update_hot_key) == Some(false) {
                         app::set_setting(HOT_KEY, false);
-                        self.alert(&is_taken(&shortcuts::start_stop().keys));
+                        let keys = shortcuts::global(Global::StartStop).keys;
+                        self.alert(&is_taken(&keys));
                         self.fill();
                     }
                 }
@@ -367,7 +405,7 @@ define_class!(
         #[unsafe(method(chooseMotion:))]
         fn choose_motion(&self, button: &NSButton) {
             let chosen = MOTIONS.get(button.tag() as usize);
-            app::set_text_setting(MOTION, chosen.map(|(_, _, value)| *value));
+            app::set_text_setting(MOTION, chosen.map(|motion| motion.value));
             self.fill();
         }
 
@@ -579,18 +617,23 @@ impl Settings {
     }
 
     fn save_keys(&self, owner: Owner, code: u16, keys: Keys) -> Result<(), String> {
-        let Owner::Editor(action) = owner else {
-            let old = shortcuts::start_stop();
-            let new = StartStop { code, keys };
-            shortcuts::set_start_stop(&new);
-            if app::with(App::update_hot_key) == Some(false) {
-                shortcuts::set_start_stop(&old);
-                return Err(is_taken(&new.keys));
+        let which = match owner {
+            Owner::Global(which) => which,
+            Owner::Editor(action) => {
+                shortcuts::set(action, &keys);
+                return Ok(());
             }
-            return Ok(());
         };
-        shortcuts::set(action, &keys);
-        Ok(())
+        let old = shortcuts::global(which);
+        let new = GlobalKeys { code, keys };
+        // Only tried out, because that is the only way to know whether it is free.
+        let is_free = HotKey::new(which, &new).is_some();
+        shortcuts::set_global(which, if is_free { &new } else { &old });
+        if is_free {
+            Ok(())
+        } else {
+            Err(is_taken(&new.keys))
+        }
     }
 
     /// Leaves all shortcuts as they are now.
@@ -890,13 +933,10 @@ impl Settings {
     /// A card with a moving picture, a name and a text. All of it is one button.
     fn motion(&self, number: usize) -> Retained<NSView> {
         let mtm = self.mtm();
-        let (name, text, value) = MOTIONS[number];
-        let current = app::text_setting(MOTION);
-        let is_known = MOTIONS
-            .iter()
-            .any(|(_, _, v)| current.as_deref() == Some(v));
-        let chosen = current.as_deref().filter(|_| is_known).unwrap_or(FOCUSED);
-        let (preview, picture) = Preview::new(value == CINEMATIC, mtm);
+        let Motion {
+            pace, name, text, ..
+        } = MOTIONS[number];
+        let (preview, picture) = Preview::new(pace, mtm);
         self.ivars().previews.borrow_mut().push(preview);
         let text = label(t(text), 11.0, false, 0.5, mtm);
         text.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
@@ -916,20 +956,29 @@ impl Settings {
         button.setTag(number as isize);
         button.setAccessibilityLabel(Some(&NSString::from_str(t(name))));
         color_view(&button, &NSColor::clearColor(), 10.0);
-        mark(&button, value == chosen);
+        mark(&button, pace == motion().pace);
         pin(&button, &card, [0.0; 4]);
         card
     }
 
     fn motions(&self) -> Vec<Retained<NSStackView>> {
         let mtm = self.mtm();
-        let cards = [self.motion(0), self.motion(1)];
-        let row = stack(&[&cards[0], &cards[1]], true, CARD_GAP, mtm);
-        // A longer text on one of them makes both higher.
-        cards[0]
-            .heightAnchor()
-            .constraintEqualToAnchor(&cards[1].heightAnchor())
-            .setActive(true);
+        let cards: Vec<_> = (0..MOTIONS.len()).map(|i| self.motion(i)).collect();
+        let rows: Vec<_> = cards
+            .chunks(2)
+            .map(|row| {
+                let row: Vec<&NSView> = row.iter().map(|card| &**card).collect();
+                stack(&row, true, CARD_GAP, mtm)
+            })
+            .collect();
+        let rows: Vec<&NSView> = rows.iter().map(|row| -> &NSView { row }).collect();
+        let row = stack(&rows, false, CARD_GAP, mtm);
+        // A longer text on one of them makes all higher. They have to be in the same view by now.
+        for card in &cards[1..] {
+            card.heightAnchor()
+                .constraintEqualToAnchor(&cards[0].heightAnchor())
+                .setActive(true);
+        }
         vec![
             self.boxed(
                 t("New recordings"),
@@ -968,13 +1017,17 @@ impl Settings {
         });
         let (mut everywhere, mut editor) = (Vec::new(), Vec::new());
         for (owner, button, refusal) in buttons {
-            let (rows, row) = if let Owner::Editor(action) = owner {
-                (&mut editor, self.row(t(action.name()), &button))
-            } else {
-                let switch = self.bare_switch(HOT_KEY);
-                let both = stack(&[&button, &switch], true, 12.0, mtm);
-                let (name, _, _) = SWITCHES[tag_of(HOT_KEY) as usize];
-                (&mut everywhere, self.row(t(name), &both))
+            let (rows, row) = match owner {
+                Owner::Editor(action) => (&mut editor, self.row(t(action.name()), &button)),
+                Owner::Global(Global::MarkZoom) => {
+                    (&mut everywhere, self.row(t(owner.name()), &button))
+                }
+                Owner::Global(Global::StartStop) => {
+                    let switch = self.bare_switch(HOT_KEY);
+                    let both = stack(&[&button, &switch], true, 12.0, mtm);
+                    let (name, _, _) = SWITCHES[tag_of(HOT_KEY) as usize];
+                    (&mut everywhere, self.row(t(name), &both))
+                }
             };
             rows.push(row);
             rows.extend(refusal);
@@ -1091,7 +1144,7 @@ impl Settings {
 struct Preview {
     screen: Retained<CALayer>,
     pointer: Retained<CALayer>,
-    is_slow: bool,
+    pace: Pace,
 }
 
 /// Where the pointer comes from, and what it clicks.
@@ -1102,7 +1155,7 @@ const LOOP: f64 = 5.0;
 const ZOOM: f64 = 1.9;
 
 impl Preview {
-    fn new(is_slow: bool, mtm: MainThreadMarker) -> (Self, Retained<NSView>) {
+    fn new(pace: Pace, mtm: MainThreadMarker) -> (Self, Retained<NSView>) {
         let view = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
         color_view(&view, &grey(0.07), 7.0);
         for (anchor, length) in [
@@ -1146,25 +1199,23 @@ impl Preview {
         let preview = Self {
             screen,
             pointer,
-            is_slow,
+            pace,
         };
         (preview, view)
     }
 
     /// Does nothing new if it already moves.
     fn play(&self) {
-        // Parts of the loop: the pointer arrives, then the zoom starts and ends, and goes back.
-        let (arrives, zoom, back) = if self.is_slow {
-            (0.22, (0.14, 0.44), (0.62, 0.94))
-        } else {
-            (0.14, (0.15, 0.25), (0.66, 0.77))
+        // Parts of the loop: the pointer arrives, then the zoom starts and ends, and goes back. The
+        // curve says how gently it starts and stops.
+        let (arrives, zoom, back, [a, b, c, d]) = match self.pace {
+            Pace::Focused => (0.14, (0.15, 0.25), (0.66, 0.77), [0.2, 0.9, 0.25, 1.0]),
+            Pace::Cinematic => (0.22, (0.14, 0.44), (0.62, 0.94), [0.45, 0.0, 0.25, 1.0]),
+            Pace::Snappy => (0.13, (0.15, 0.2), (0.7, 0.76), [0.1, 0.9, 0.2, 1.0]),
+            Pace::Floating => (0.2, (0.14, 0.34), (0.64, 0.86), [0.65, 0.0, 0.35, 1.0]),
+            Pace::Steady => (0.18, (0.14, 0.3), (0.64, 0.82), [0.0, 0.0, 1.0, 1.0]),
         };
-        // The quick one starts fast and comes to rest softly. The slow one also starts softly.
-        let curve = if self.is_slow {
-            CAMediaTimingFunction::functionWithControlPoints(0.45, 0.0, 0.25, 1.0)
-        } else {
-            CAMediaTimingFunction::functionWithControlPoints(0.2, 0.9, 0.25, 1.0)
-        };
+        let curve = CAMediaTimingFunction::functionWithControlPoints(a, b, c, d);
         let times = [0.0, zoom.0, zoom.1, back.0, back.1, 1.0];
         let sizes = [1.0, 1.0, ZOOM, ZOOM, 1.0, 1.0].map(NSNumber::new_f64);
         let sizes: Vec<&AnyObject> = sizes.iter().map(|size| -> &AnyObject { size }).collect();

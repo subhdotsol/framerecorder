@@ -3,6 +3,7 @@
 pub mod captions;
 pub mod cuts;
 pub mod export;
+pub mod find;
 mod gif;
 pub mod log;
 pub mod marks;

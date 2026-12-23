@@ -9,7 +9,7 @@ use std::time::Duration;
 use block2::RcBlock;
 use media::Reason;
 use objc2::AnyThread;
-use objc2_foundation::{NSError, NSURL};
+use objc2_foundation::{NSError, NSLocale, NSString, NSURL};
 use objc2_speech::*;
 
 use crate::cuts::Cuts;
@@ -47,9 +47,21 @@ pub fn ask(done: impl Fn(bool) + Send + 'static) {
     unsafe { SFSpeechRecognizer::requestAuthorization(&block) };
 }
 
-/// Listens to a recording. This asks for the speech recognition permission, and takes a while, so
+/// The languages that macOS can recognize, like `de-DE`.
+pub fn languages() -> Vec<String> {
+    // SAFETY: plain calls.
+    let locales = unsafe { SFSpeechRecognizer::supportedLocales() };
+    let locales = locales.iter();
+    let mut languages: Vec<_> = locales
+        .map(|locale| locale.localeIdentifier().to_string())
+        .collect();
+    languages.sort();
+    languages
+}
+
+/// Listens to a recording in this language, or in that of the Mac. This asks for the speech recognition permission, and takes a while, so
 /// it must not run on the main thread.
-pub fn transcribe(video: &Path) -> Result<Vec<Caption>, Reason> {
+pub fn transcribe(video: &Path, language: Option<&str>) -> Result<Vec<Caption>, Reason> {
     let (sender, answer) = channel();
     ask(move |is_allowed| {
         let _ = sender.send(is_allowed);
@@ -63,8 +75,16 @@ pub fn transcribe(video: &Path) -> Result<Vec<Caption>, Reason> {
     let url = NSURL::from_file_path(voice).ok_or("the file path is not valid")?;
     // SAFETY: plain calls. The handler only uses a channel, so it can run on any thread.
     unsafe {
-        let recognizer = SFSpeechRecognizer::init(SFSpeechRecognizer::alloc())
-            .ok_or("macOS cannot recognize speech in the language of this Mac")?;
+        let recognizer = SFSpeechRecognizer::alloc();
+        let recognizer = match language {
+            Some(language) => {
+                let locale = NSLocale::localeWithLocaleIdentifier(&NSString::from_str(language));
+                SFSpeechRecognizer::initWithLocale(recognizer, &locale)
+                    .ok_or("macOS cannot recognize speech in this language")?
+            }
+            None => SFSpeechRecognizer::init(recognizer)
+                .ok_or("macOS cannot recognize speech in the language of this Mac")?,
+        };
         if !recognizer.supportsOnDeviceRecognition() {
             return Err(
                 "turn on Dictation in System Settings > Keyboard once, so that macOS \

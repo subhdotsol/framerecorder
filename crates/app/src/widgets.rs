@@ -154,9 +154,24 @@ pub fn grid(
     stack(&rows, false, spacing, mtm)
 }
 
-/// Gives a flat button its size and color.
-fn flat(button: &NSButton, size: NSSize, white: f64) {
+/// A button without a frame around it, in the color of all buttons.
+fn flat(
+    title: &str,
+    size: NSSize,
+    target: &AnyObject,
+    action: Sel,
+    mtm: MainThreadMarker,
+) -> Retained<NSButton> {
+    // The methods that make a whole button also measure its glass, which takes longer than all of
+    // this.
+    let button = NSButton::initWithFrame(NSButton::alloc(mtm), NSRect::ZERO);
     button.setBordered(false);
+    button.setTitle(&NSString::from_str(title));
+    // SAFETY: `target` implements the action, and nothing uses it once it is gone.
+    unsafe {
+        button.setTarget(Some(target));
+        button.setAction(Some(action));
+    }
     button
         .widthAnchor()
         .constraintEqualToConstant(size.width)
@@ -165,7 +180,8 @@ fn flat(button: &NSButton, size: NSSize, white: f64) {
         .heightAnchor()
         .constraintEqualToConstant(size.height)
         .setActive(true);
-    color_view(button, &grey(white), 7.0);
+    color_view(&button, &grey(0.15), 7.0);
+    button
 }
 
 /// A button that only shows a picture. `target` has to implement `action`, and has to live as
@@ -177,11 +193,8 @@ pub fn picture_button(
     action: Sel,
     mtm: MainThreadMarker,
 ) -> Retained<NSButton> {
-    // SAFETY: see above.
-    let button = unsafe {
-        NSButton::buttonWithImage_target_action(&NSImage::new(), Some(target), Some(action), mtm)
-    };
-    flat(&button, size, 0.15);
+    let button = flat("", size, target, action, mtm);
+    button.setImagePosition(NSCellImagePosition::ImageOnly);
     button.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
     button.setAccessibilityLabel(Some(&NSString::from_str(name)));
     button.setToolTip(Some(&NSString::from_str(name)));
@@ -213,11 +226,7 @@ pub fn text_button(
     action: Sel,
     mtm: MainThreadMarker,
 ) -> Retained<NSButton> {
-    let title = NSString::from_str(name);
-    // SAFETY: see above.
-    let button =
-        unsafe { NSButton::buttonWithTitle_target_action(&title, Some(target), Some(action), mtm) };
-    flat(&button, size, 0.15);
+    let button = flat(name, size, target, action, mtm);
     fit_text(&button, size.width);
     button
 }

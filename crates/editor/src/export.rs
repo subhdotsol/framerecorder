@@ -172,16 +172,17 @@ fn frame_format() -> Retained<NSDictionary<NSString, AnyObject>> {
 }
 
 /// The frames of a video, one after the other.
-struct Frames {
+pub(crate) struct Frames {
     _reader: Retained<AVAssetReader>,
     output: Retained<AVAssetReaderTrackOutput>,
     current: Option<CFRetained<CVPixelBuffer>>,
-    next: Option<(f64, CFRetained<CVPixelBuffer>)>,
+    /// When it is shown, in seconds.
+    pub next: Option<(f64, CFRetained<CVPixelBuffer>)>,
 }
 
 impl Frames {
     /// Only a range of the file, which saves decoding what was cut out.
-    fn open(path: &Path, range: (f64, f64)) -> Result<Self, Reason> {
+    pub fn open(path: &Path, range: (f64, f64)) -> Result<Self, Reason> {
         let source = Source::open(path)?;
         // SAFETY: a constant.
         let track = source.track(unsafe { AVMediaTypeVideo }.unwrap());
@@ -197,7 +198,7 @@ impl Frames {
         Ok(frames)
     }
 
-    fn read(&self) -> Option<(f64, CFRetained<CVPixelBuffer>)> {
+    pub fn read(&self) -> Option<(f64, CFRetained<CVPixelBuffer>)> {
         loop {
             // SAFETY: plain calls on an output that is being read.
             unsafe {
@@ -211,7 +212,7 @@ impl Frames {
     }
 
     /// The frame that is visible at `time`, which must not be earlier than the last one asked for.
-    fn at(&mut self, time: f64) -> Option<&CVPixelBuffer> {
+    pub fn at(&mut self, time: f64) -> Option<&CVPixelBuffer> {
         // Half a millisecond, because times are rounded in the file.
         while self.current.is_none() || self.next.as_ref().is_some_and(|(t, _)| *t <= time + 5e-4) {
             let Some((_, picture)) = self.next.take() else {
@@ -314,7 +315,7 @@ struct Film {
 
 impl Film {
     fn open(video: &Path, scene: Scene, long: Option<u32>) -> Result<Self, Reason> {
-        let reel = Reel::open(video, &scene.extras)?;
+        let reel = Reel::open(video, &scene.extras, scene.facecam.file.as_deref())?;
         let cuts = Cuts::new(&scene.parts, &reel.lengths()).joined();
         let has_facecam = scene.facecam.is_shown;
         let (screen, facecam) = open_part(&reel, cuts.parts()[0], has_facecam)?;
@@ -350,7 +351,12 @@ impl Film {
             size: source.size(),
             turns: source.stored.turns,
             is_cropped: source.start == 0.0,
-            facecam: self.facecam.as_mut().and_then(|frames| frames.at(in_file)),
+            moment: now,
+            facecam: self
+                .facecam
+                .as_mut()
+                .and_then(|frames| frames.at(in_file))
+                .zip(source.facecam.as_ref().map(|facecam| facecam.stored.turns)),
         };
         self.renderer.draw(now, &pictures, to)
     }
@@ -402,7 +408,7 @@ fn open_part(
     let source = reel.at(part.start);
     let range = (part.start - source.start, part.end - source.start);
     let facecam = source.facecam.as_ref().filter(|_| has_facecam);
-    let facecam = facecam.and_then(|file| Frames::open(file, range).ok());
+    let facecam = facecam.and_then(|facecam| Frames::open(&facecam.path, range).ok());
     Ok((Frames::open(&source.path, range)?, facecam))
 }
 

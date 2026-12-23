@@ -133,6 +133,13 @@ pub fn fill(template: &str, values: &[&str]) -> String {
     text
 }
 
+/// A language like `de-DE` as the user calls it.
+pub fn name_of(code: &str) -> String {
+    let code = NSString::from_str(code);
+    let name = locale().localizedStringForLocaleIdentifier(&code);
+    name.to_string()
+}
+
 /// For dates and numbers. The language alone does not say how the user writes them, so what is set
 /// in macOS counts if it is about the same language.
 pub fn locale() -> Retained<NSLocale> {

@@ -28,7 +28,7 @@ use crate::settings::{
     FIXED_POINTER, FORMAT, H264, HIDE_CONTROLS, HOT_KEY, NO_EDITOR, NO_LIBRARY, NOT_IN_DOCK,
     NOT_IN_DOCK_WHILE_RECORDING, RATE, SYSTEM_AUDIO, Settings,
 };
-use crate::shortcuts;
+use crate::shortcuts::{self, Global};
 use crate::studio::Studio;
 
 const SCREEN_SETTINGS: &str =
@@ -108,6 +108,8 @@ pub struct Ivars {
     panel: RefCell<Option<Rc<Panel>>>,
     home: OnceCell<Retained<Home>>,
     hot_key: RefCell<Option<HotKey>>,
+    /// The one that marks a zoom, while something is recorded.
+    zoom_key: RefCell<Option<HotKey>>,
     /// The editor, while a recording is open in it.
     studio: RefCell<Option<Retained<Studio>>>,
     /// The controls were hidden for the editor, and come back when it is closed.
@@ -478,6 +480,7 @@ impl App {
             panel: RefCell::default(),
             home: OnceCell::new(),
             hot_key: RefCell::default(),
+            zoom_key: RefCell::default(),
             studio: RefCell::default(),
             is_hidden_for_editor: Cell::default(),
             menu: OnceCell::new(),
@@ -613,9 +616,27 @@ impl App {
         *hot_key = None;
         let is_wanted = setting(HOT_KEY);
         if is_wanted {
-            *hot_key = HotKey::new(&shortcuts::start_stop());
+            let which = Global::StartStop;
+            *hot_key = HotKey::new(which, &shortcuts::global(which));
         }
         hot_key.is_some() == is_wanted
+    }
+
+    /// Other apps can use its keys whenever nothing is recorded.
+    fn update_zoom_key(&self) {
+        let is_wanted = self.ivars().state.get() == State::Recording;
+        let zoom_key = &mut *self.ivars().zoom_key.borrow_mut();
+        if zoom_key.is_some() != is_wanted {
+            let which = Global::MarkZoom;
+            let new = || HotKey::new(which, &shortcuts::global(which));
+            *zoom_key = is_wanted.then(new).flatten();
+        }
+    }
+
+    /// The user wants a zoom to where the pointer is now.
+    pub fn mark_zoom(&self) {
+        self.send(Order::MarkZoom);
+        self.panel().flash();
     }
 
     /// Until the next update, its keys reach the settings, which wait for some.
@@ -895,6 +916,7 @@ impl App {
         match event {
             Event::State(state) => {
                 ivars.state.set(state);
+                self.update_zoom_key();
                 self.update();
                 self.update_camera();
                 self.windows_changed();

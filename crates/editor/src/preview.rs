@@ -18,7 +18,6 @@ use objc2_metal::{MTLDrawable, MTLPixelFormat};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 
 use crate::cuts::{Cuts, Part};
-use crate::export::Stored;
 use crate::marks::Space;
 use crate::mix;
 use crate::reel::Reel;
@@ -57,7 +56,7 @@ fn item(
         );
         let first = reel.first();
         let file = if of_facecam {
-            first.facecam.as_ref()
+            first.facecam.as_ref().map(|facecam| &facecam.path)
         } else {
             Some(&first.path)
         };
@@ -168,16 +167,24 @@ impl Track {
 /// A second player for the facecam, if any video has one.
 fn open_facecam(plan: &Plan) -> Result<Option<Track>, Reason> {
     let mut files = plan.reel.sources().iter();
-    let file = files.find_map(|source| source.facecam.as_deref());
-    file.map(|file| Track::open(plan, Stored::of(file)?.size, true))
+    let facecam = files.find_map(|source| source.facecam.as_ref());
+    facecam
+        .map(|facecam| Track::open(plan, facecam.stored.size, true))
         .transpose()
 }
 
 /// Whether nothing but volumes is different, and the player already has a mix for them.
 fn is_same_but_volume(old: &Preview, cuts: &Cuts, sounds: &[Sound]) -> bool {
     let was_plain = old.cuts.is_plain() && old.sounds.is_empty();
+    let plain = |part: &Part| Part {
+        volume: 1.0,
+        microphone: 1.0,
+        system: 1.0,
+        ..*part
+    };
+    // With another balance, the sound comes from other files.
     let is_same_part =
-        |a: &Part, b: &Part| Part { volume: 1.0, ..*a } == Part { volume: 1.0, ..*b };
+        |a: &Part, b: &Part| plain(a) == plain(b) && a.has_own_mix() == b.has_own_mix();
     let is_same_sound = |a: &Sound, b: &Sound| {
         (&a.path, a.start, a.length, a.offset) == (&b.path, b.start, b.length, b.offset)
     };
@@ -213,7 +220,7 @@ pub struct Preview {
 
 impl Preview {
     pub fn open(video: &Path, scene: Scene, mtm: MainThreadMarker) -> Result<Self, Reason> {
-        let reel = Reel::open(video, &scene.extras)?;
+        let reel = Reel::open(video, &scene.extras, scene.facecam.file.as_deref())?;
         let cuts = Cuts::new(&scene.parts, &reel.lengths());
         let sounds = scene.sounds.clone();
         let plan = Plan {
@@ -290,13 +297,21 @@ impl Preview {
 
     /// Fails if the clips cannot be played. The look is changed either way.
     pub fn set_scene(&mut self, scene: Scene) -> Result<(), Reason> {
-        let has_new_reel = {
+        let (has_new_facecam, has_new_reel) = {
             let old = self.renderer.scene();
-            old.extras != scene.extras
+            let has_new_facecam = old.facecam.file != scene.facecam.file;
+            (
+                has_new_facecam,
+                has_new_facecam || old.extras != scene.extras,
+            )
         };
         if has_new_reel {
             let video = self.reel.first().path.clone();
-            self.reel = Reel::open(&video, &scene.extras)?;
+            self.reel = Reel::open(&video, &scene.extras, scene.facecam.file.as_deref())?;
+            if has_new_facecam {
+                // It can have another size.
+                self.facecam = None;
+            }
             self.renderer.set_log(render::log(&self.reel)?);
         }
         let (width, height) = self.renderer.size();
@@ -493,7 +508,7 @@ impl Preview {
             return Ok(());
         };
         // Right after a cut, the last frame can still be that of another video.
-        let (part, _) = self.cuts.at(*shown);
+        let (part, moment) = self.cuts.at(*shown);
         let source = self.reel.at(self.cuts.parts()[part].start);
         if let Some(previous) = self.previous.take() {
             previous.finish()?;
@@ -505,14 +520,17 @@ impl Preview {
             let Some(drawable) = self.layer.nextDrawable() else {
                 return Ok(());
             };
-            let facecam = self.facecam.as_ref().filter(|_| source.facecam.is_some());
-            let facecam = facecam.and_then(|track| track.current.as_ref());
+            let facecam = source.facecam.as_ref().and_then(|own| {
+                let (picture, _) = self.facecam.as_ref()?.current.as_ref()?;
+                Some((&**picture, own.stored.turns))
+            });
             let pictures = Pictures {
                 screen,
                 size: source.size(),
                 turns: source.stored.turns,
                 is_cropped: source.start == 0.0,
-                facecam: facecam.map(|(picture, _)| &**picture),
+                moment,
+                facecam,
             };
             let show: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
             let drawing =

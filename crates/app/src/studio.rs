@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use dispatch2::{DispatchQueue, DispatchTime};
 use editor::cuts::{Cuts, Part};
 use editor::export::{ExportSettings, Outcome};
+use editor::find::{self, Found, Wanted};
 use editor::log::Log;
 use editor::marks::{Space, mark_at};
 use editor::mix;
@@ -17,7 +18,8 @@ use editor::motion::suggest_zooms;
 use editor::preview::Preview;
 use editor::samples::Samples;
 use editor::scene::{
-    Background, CaptionStyle, Cover, Extra, Focus, Mark, Note, Scene, Shape, Sound, Zoom,
+    Align, Background, Caption, CaptionStyle, Cover, Entrance, Extra, Focus, Mark, Note, Scene,
+    Shape, Sound, Zoom,
 };
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
@@ -29,22 +31,23 @@ use objc2_foundation::{
 };
 use objc2_quartz_core::{CADisplayLink, CATransaction};
 
-use crate::app::App;
+use crate::app::{App, set_text_setting, text_setting};
 use crate::controller::sentence;
 use crate::crop::Crop;
 use crate::export::{self, Export};
+use crate::fonts;
 use crate::home::{Made, color_view, label, pin};
-use crate::lang::{fill, later, t};
+use crate::lang::{self, fill, later, t};
 use crate::library;
 use crate::look;
 use crate::panel::{clock, icon_symbol};
-use crate::panels::{self, Choice, Panels};
+use crate::panels::{self, Choice, Contents, Panels};
 use crate::rail::Rail;
 use crate::shortcuts::{self, Action};
 use crate::stage::Stage;
 use crate::theme::{accent, grey, white};
 use crate::tracks::{self, Tracks};
-use crate::widgets::{icon_button, slider, small_symbol, spacer, stack, text_button};
+use crate::widgets::{icon_button, slider, small_symbol, spacer, stack, switch_row, text_button};
 
 const MIN_SIZE: NSSize = NSSize::new(980.0, 620.0);
 const RAIL: f64 = 40.0;
@@ -58,6 +61,11 @@ const MAX_STEPS: usize = 100;
 /// Length of a zoom that is added by hand.
 const NEW_ZOOM: f64 = 3.0;
 const NEW_NOTE: f64 = 3.0;
+const NEW_CAPTION: f64 = 2.0;
+/// The language that is spoken, like `de-DE`, or nothing for that of the Mac.
+const SPOKEN: &str = "captionLanguage";
+/// The width of the question what to look for.
+const QUESTION: f64 = 300.0;
 /// How far from a handle the pointer still takes hold of it.
 const REACH: f64 = 11.0;
 /// Music should not drown a voice.
@@ -87,6 +95,7 @@ pub enum Selection {
     Nothing,
     Zoom(usize),
     Part(usize),
+    Caption(usize),
     Note(usize),
     /// An arrow, a picture or a mask.
     Mark(usize),
@@ -133,6 +142,8 @@ pub struct Ivars {
     export: RefCell<Option<Arc<AtomicBool>>>,
     exported: RefCell<Option<PathBuf>>,
     is_listening: Cell<bool>,
+    /// Stops the search for something in the video.
+    search: RefCell<Option<Arc<AtomicBool>>>,
     /// What is chosen in the export options.
     choice: RefCell<Export>,
     /// The tenth of a second that is shown, and whether the video plays.
@@ -304,9 +315,184 @@ define_class!(
             self.change(|scene| match well.tag() {
                 panels::NOTE_WELL => Choice::NoteColor(color).apply(scene, selection),
                 panels::MARK_WELL => Choice::MarkColor(color).apply(scene, selection),
-                panels::CLICK_WELL => scene.pointer.click_color = color,
-                _ => scene.caption_look.color = color,
+                panels::CAPTION_WELL => scene.caption_look.color = color,
+                button => {
+                    let button = panels::CLICK_WELLS[button as usize];
+                    Choice::ClickColor(button, color).apply(scene, selection);
+                }
             });
+        }
+
+        /// Shows how the clicks of another button look.
+        #[unsafe(method(chooseButton:))]
+        fn choose_button(&self, button: &NSButton) {
+            let scene = self.scene();
+            self.panels(|panels| panels.show_button(button.tag() as usize, &scene));
+        }
+
+        /// The menu of all fonts. Its button says what the font is for.
+        #[unsafe(method(showFonts:))]
+        fn show_fonts(&self, button: &NSButton) {
+            let mtm = self.mtm();
+            let menu = NSMenu::new(mtm);
+            let own = self.font_of(button.tag());
+            let add = |title: &str, family: Option<&str>, action| {
+                let item = self.plain_item(&menu, title, action);
+                item.setTag(button.tag());
+                if let Some(family) = family {
+                    // SAFETY: any object can be represented.
+                    unsafe { item.setRepresentedObject(Some(&NSString::from_str(family))) };
+                }
+                if action == sel!(chooseFont:) && own.as_deref() == family {
+                    item.setState(NSControlStateValueOn);
+                }
+            };
+            add(t("From the style"), None, sel!(chooseFont:));
+            add(t("Add a Font File…"), None, sel!(addFont:));
+            add(t("Find More Fonts…"), None, sel!(findFonts:));
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            for family in fonts::families(mtm) {
+                add(&family, Some(&family), sel!(chooseFont:));
+            }
+            menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::ZERO, Some(button));
+        }
+
+        #[unsafe(method(chooseFont:))]
+        fn choose_font(&self, item: &NSMenuItem) {
+            let family = item.representedObject();
+            let family = family.and_then(|family| family.downcast::<NSString>().ok());
+            self.set_font(item.tag(), family.map(|family| family.to_string()));
+        }
+
+        #[unsafe(method(addFont:))]
+        fn add_font(&self, item: &NSMenuItem) {
+            for file in self.choose_files(t("Choose font files.")) {
+                match fonts::add(&file) {
+                    Ok(family) => self.set_font(item.tag(), Some(family)),
+                    Err(error) => self.say(&sentence(&error.to_string())),
+                }
+            }
+        }
+
+        #[unsafe(method(findFonts:))]
+        fn find_fonts(&self, _: Option<&AnyObject>) {
+            crate::app::open_settings_page(fonts::MORE);
+        }
+
+        #[unsafe(method(showLanguages:))]
+        fn show_languages(&self, button: &NSButton) {
+            let menu = NSMenu::new(self.mtm());
+            let own = text_setting(SPOKEN);
+            let add = |name: &str, code: Option<&str>| {
+                let item = self.plain_item(&menu, name, sel!(chooseLanguage:));
+                if let Some(code) = code {
+                    // SAFETY: any object can be represented.
+                    unsafe { item.setRepresentedObject(Some(&NSString::from_str(code))) };
+                }
+                if own.as_deref() == code {
+                    item.setState(NSControlStateValueOn);
+                }
+            };
+            add(t("Language of this Mac"), None);
+            let codes = editor::captions::languages().into_iter();
+            let mut languages: Vec<_> = codes.map(|code| (lang::name_of(&code), code)).collect();
+            languages.sort();
+            for (name, code) in &languages {
+                add(name, Some(code));
+            }
+            menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::ZERO, Some(button));
+        }
+
+        #[unsafe(method(chooseLanguage:))]
+        fn choose_language(&self, item: &NSMenuItem) {
+            let code = item.representedObject();
+            let code = code.and_then(|code| code.downcast::<NSString>().ok());
+            set_text_setting(SPOKEN, code.map(|code| code.to_string()).as_deref());
+            self.show_values();
+        }
+
+        /// Shows another video in the place of the camera.
+        #[unsafe(method(chooseCameraVideo:))]
+        fn choose_camera_video(&self, _: Option<&AnyObject>) {
+            let files = self.choose_files(t("Choose the video to show as the camera."));
+            let Some(file) = files.into_iter().next() else {
+                return;
+            };
+            if media::video_length(&file).is_none() {
+                let name = file.file_name().unwrap_or_default().to_string_lossy();
+                return self.say(&fill(t("{} is not a video that can be played."), &[&name]));
+            }
+            self.change(|scene| {
+                scene.facecam.file = Some(file);
+                scene.facecam.is_shown = true;
+            });
+        }
+
+        #[unsafe(method(removeCameraVideo:))]
+        fn remove_camera_video(&self, _: Option<&AnyObject>) {
+            self.change(|scene| scene.facecam.file = None);
+        }
+
+        /// Lets the selected mask follow what is below it now.
+        #[unsafe(method(followSelected:))]
+        fn follow_selected(&self, _: Option<&AnyObject>) {
+            let Selection::Mark(number) = self.selection() else {
+                return;
+            };
+            let mark = self.scene().marks[number].clone();
+            let now = self.cuts().to_recording(self.time());
+            if !mark.is_shown(now) {
+                return self.say(t("Move the red line to where the mask is on the right place."));
+            }
+            let Shape::Mask { area, .. } = mark.shape.at(now) else {
+                return;
+            };
+            let (video, start, length) = self.video_at(now);
+            let range = ((mark.start - start).max(0.0), (mark.end - start).min(length));
+            self.search(
+                move |progress| find::follow(&video, now - start, area, range, progress),
+                move |studio, found| studio.take_track(&mark, found, start),
+            );
+        }
+
+        #[unsafe(method(stopFollowing:))]
+        fn stop_following(&self, _: Option<&AnyObject>) {
+            let Selection::Mark(number) = self.selection() else {
+                return;
+            };
+            let now = self.cuts().to_recording(self.time());
+            self.change(|scene| {
+                let mark = &mut scene.marks[number];
+                mark.shape = mark.shape.at(now);
+                if let Shape::Mask { track, .. } = &mut mark.shape {
+                    *track = Arc::default();
+                }
+            });
+        }
+
+        /// Asks what to look for, and puts a mask on everything that is found.
+        #[unsafe(method(findPrivateData:))]
+        fn find_private_data(&self, _: Option<&AnyObject>) {
+            let Some(wanted) = self.ask_wanted() else {
+                return;
+            };
+            let sources = self.ivars().preview.borrow().reel().sources().to_vec();
+            self.search(
+                move |progress| {
+                    let count = sources.len() as f32;
+                    let mut all = Vec::new();
+                    for (i, source) in sources.iter().enumerate() {
+                        let own = |part: f32| progress((i as f32 + part) / count);
+                        let Some(found) = find::find(&source.path, &wanted, own)? else {
+                            return Ok(None);
+                        };
+                        // On the reel, all videos are one after the other.
+                        all.extend(found.into_iter().map(|found| found.later(source.start)));
+                    }
+                    Ok(Some(all))
+                },
+                Self::take_masks,
+            );
         }
 
         #[unsafe(method(chooseShape:))]
@@ -437,7 +623,10 @@ define_class!(
                     let shape = mark.shape.dragged(None, [0.0, 0.0], [0.02, 0.05], &space);
                     self.add_mark(Mark { shape, ..mark });
                 }
-                Selection::Zoom(_) | Selection::Sound(_) | Selection::Nothing => {
+                Selection::Zoom(_)
+                | Selection::Caption(_)
+                | Selection::Sound(_)
+                | Selection::Nothing => {
                     self.say(t("Choose a clip, a text, an arrow, a picture or a mask to duplicate."));
                 }
             }
@@ -465,9 +654,12 @@ define_class!(
             self.menu_item(&menu, t("Clip from This Mac…"), sel!(addVideo:), "folder");
             menu.addItem(&NSMenuItem::separatorItem(mtm));
             self.menu_item(&menu, t("Text"), sel!(addText:), "textformat");
+            self.menu_item(&menu, t("Caption"), sel!(addCaption:), "captions.bubble");
             self.menu_item(&menu, t("Arrow"), sel!(addArrow:), "arrow.up.right");
             self.menu_item(&menu, t("Picture…"), sel!(addPicture:), "photo");
             self.menu_item(&menu, t("Blur or Mask"), sel!(addMask:), "eye.slash");
+            let icon = "person.badge.shield.checkmark";
+            self.menu_item(&menu, t("Hide Private Data…"), sel!(findPrivateData:), icon);
             menu.addItem(&NSMenuItem::separatorItem(mtm));
             self.menu_item(&menu, t("Music or Sound…"), sel!(addSound:), "music.note");
             let at = NSPoint::new(0.0, button.bounds().size.height + 6.0);
@@ -507,10 +699,47 @@ define_class!(
                 size: 2.0,
                 color: [1.0; 3],
                 style: CaptionStyle::Minimal,
+                font: None,
+                bold: false,
+                italic: false,
+                underlined: false,
+                align: Align::Center,
+                entrance: Entrance::Fade,
             });
             // The user wants to write something else right away.
             if let Some(views) = self.ivars().views.get() {
                 views.window.makeFirstResponder(Some(&views.panels.note));
+            }
+        }
+
+        #[unsafe(method(addCaption:))]
+        fn add_caption(&self, _: Option<&AnyObject>) {
+            let now = self.cuts().to_recording(self.time());
+            let captions = self.scene().captions;
+            let place = captions.partition_point(|caption| caption.start <= now);
+            let from = place.checked_sub(1).map_or(0.0, |i| captions[i].end).max(now);
+            let end = self.cuts().source_of(now).1;
+            let to = captions.get(place).map_or(end, |next| next.start.min(end));
+            let to = to.min(from + NEW_CAPTION);
+            if to - from < 0.3 {
+                return self.say(t("There already is a caption here."));
+            }
+            self.change(|scene| {
+                scene.captions.insert(
+                    place,
+                    Caption {
+                        start: from,
+                        end: to,
+                        text: t("Your text").into(),
+                        words: Vec::new(),
+                    },
+                );
+                scene.caption_look.are_shown = true;
+            });
+            self.select(Selection::Caption(place));
+            self.go_to(self.cuts().to_video(from + 0.05));
+            if let Some(views) = self.ivars().views.get() {
+                views.window.makeFirstResponder(Some(&views.panels.caption));
             }
         }
 
@@ -548,6 +777,7 @@ define_class!(
                 strength: 0.4,
                 color: [0.0; 3],
                 roundness: 0.1,
+                track: Arc::default(),
             };
             let now = self.cuts().to_recording(self.time());
             let (start, end) = self.cuts().source_of(now);
@@ -587,6 +817,9 @@ define_class!(
                     }
                     self.set_cuts(&cuts);
                 }
+                Selection::Caption(number) => self.change(|scene| {
+                    scene.captions.remove(number);
+                }),
                 Selection::Note(number) => self.change(|scene| {
                     scene.notes.remove(number);
                 }),
@@ -607,7 +840,7 @@ define_class!(
                 let preview = self.ivars().preview.borrow();
                 let sources = preview.reel().sources().iter();
                 let zooms = sources.flat_map(|source| {
-                    automatic_zooms(&source.path, source.length, source.start)
+                    automatic_zooms(&source.path, source.length, source.start, true)
                 });
                 zooms.collect::<Vec<_>>()
             };
@@ -730,8 +963,9 @@ define_class!(
             self.say(t("Listening…"));
             self.show_values();
             let (id, video) = (self.id(), self.ivars().video.clone());
+            let language = text_setting(SPOKEN);
             std::thread::spawn(move || {
-                let result = editor::captions::transcribe(&video);
+                let result = editor::captions::transcribe(&video, language.as_deref());
                 on_main(id, move |studio| {
                     studio.ivars().is_listening.set(false);
                     match result {
@@ -838,16 +1072,33 @@ fn with_id(id: u64, action: impl FnOnce(&Studio)) {
     });
 }
 
-/// Zooms to the clicks in a video that starts at `start` on the reel.
-fn automatic_zooms(video: &Path, length: f64, start: f64) -> Vec<Zoom> {
+/// Zooms to the places that were marked in a video that starts at `start` on the reel, and to its
+/// clicks if `with_clicks`.
+fn automatic_zooms(video: &Path, length: f64, start: f64, with_clicks: bool) -> Vec<Zoom> {
     // Without a pointer log there is nothing to zoom to, which is fine.
-    let zooms = Log::read(video).map_or_else(|_| Vec::new(), |log| suggest_zooms(&log, length));
+    let zooms = Log::read(video).map_or_else(
+        |_| Vec::new(),
+        |log| suggest_zooms(&log, length, with_clicks),
+    );
     let zooms = zooms.into_iter().map(|zoom| Zoom {
         start: start + zoom.start,
         end: start + zoom.end,
         ..zoom
     });
     zooms.collect()
+}
+
+/// A mask on something that was found.
+fn new_mask(found: Found, cover: Cover, strength: f32) -> Shape {
+    Shape::Mask {
+        area: found.track[0].area,
+        cover,
+        strength,
+        color: [0.0; 3],
+        // Round corners would leave something of it.
+        roundness: 0.0,
+        track: Arc::new(found.track),
+    }
 }
 
 impl Studio {
@@ -860,9 +1111,7 @@ impl Studio {
             Ok(Some(scene)) => scene,
             Ok(None) => {
                 let mut scene = look::kept().unwrap_or_default();
-                if look::adds_zooms() {
-                    scene.zooms = automatic_zooms(video, length, 0.0);
-                }
+                scene.zooms = automatic_zooms(video, length, 0.0, look::adds_zooms());
                 look::set_movement(&mut scene);
                 scene
             }
@@ -888,6 +1137,7 @@ impl Studio {
             export: RefCell::default(),
             exported: RefCell::default(),
             is_listening: Cell::default(),
+            search: RefCell::default(),
             choice: RefCell::new(Export::load()),
             shown: Cell::default(),
             views: OnceCell::new(),
@@ -963,6 +1213,7 @@ impl Studio {
             Selection::Nothing => true,
             Selection::Zoom(i) => i < scene.zooms.len(),
             Selection::Part(i) => i < scene.parts.len().max(1),
+            Selection::Caption(i) => i < scene.captions.len(),
             Selection::Note(i) => i < scene.notes.len(),
             Selection::Mark(i) => i < scene.marks.len(),
             Selection::Sound(i) => i < scene.sounds.len(),
@@ -1002,15 +1253,197 @@ impl Studio {
         action: Sel,
         icon: &str,
     ) -> Retained<NSMenuItem> {
+        let item = self.plain_item(menu, title, action);
+        item.setImage(Some(&small_symbol(icon)));
+        item
+    }
+
+    fn plain_item(&self, menu: &NSMenu, title: &str, action: Sel) -> Retained<NSMenuItem> {
         // SAFETY: `self` implements every action used here, and nothing uses it once it is gone.
         unsafe {
             let title = NSString::from_str(title);
             let item =
                 menu.addItemWithTitle_action_keyEquivalent(&title, Some(action), ns_string!(""));
             item.setTarget(Some(self));
-            item.setImage(Some(&small_symbol(icon)));
             item
         }
+    }
+
+    /// The font of the captions, or of the selected text.
+    fn font_of(&self, owner: isize) -> Option<String> {
+        let scene = self.ivars().scene.borrow();
+        match (owner, self.selection()) {
+            (panels::CAPTION_FONT, _) => scene.caption_look.font.clone(),
+            (_, Selection::Note(i)) => scene.notes[i].font.clone(),
+            _ => None,
+        }
+    }
+
+    fn set_font(&self, owner: isize, family: Option<String>) {
+        let selection = self.selection();
+        self.change(|scene| match (owner, selection) {
+            (panels::CAPTION_FONT, _) => scene.caption_look.font = family,
+            (_, Selection::Note(i)) => scene.notes[i].font = family,
+            _ => {}
+        });
+    }
+
+    /// The file that holds a moment of the reel, and where it starts there and how long it is.
+    fn video_at(&self, moment: f64) -> (PathBuf, f64, f64) {
+        let preview = self.ivars().preview.borrow();
+        let source = preview.reel().at(moment);
+        (source.path.clone(), source.start, source.length)
+    }
+
+    /// Asks which private data to look for. Nothing if the user does not want to.
+    fn ask_wanted(&self) -> Option<Wanted> {
+        let mtm = self.mtm();
+        let names = [
+            t("Email addresses"),
+            t("Phone numbers"),
+            t("Card numbers"),
+            t("Keys and passwords of programs"),
+            t("Faces"),
+        ];
+        let rows = names.map(|name| {
+            let (row, switch) = switch_row(name, QUESTION, mtm);
+            switch.setState(NSControlStateValueOn);
+            (row, switch)
+        });
+        let words = NSTextField::initWithFrame(NSTextField::alloc(mtm), NSRect::ZERO);
+        let hint = t("Other words, with commas in between");
+        words.setPlaceholderString(Some(&NSString::from_str(hint)));
+        words
+            .widthAnchor()
+            .constraintEqualToConstant(QUESTION)
+            .setActive(true);
+        let mut views: Vec<&NSView> = rows.iter().map(|(row, _)| -> &NSView { row }).collect();
+        views.push(&words);
+        let content = stack(&views, false, 10.0, mtm);
+        content.setFrameSize(content.fittingSize());
+
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&NSString::from_str(t("Hide private data")));
+        alert.setInformativeText(&NSString::from_str(t(
+            "The app looks through the video on this Mac and covers what it finds, also while it moves. It can miss something, so watch the whole video before you share it.",
+        )));
+        alert.addButtonWithTitle(&NSString::from_str(t("Find and Hide")));
+        alert.addButtonWithTitle(&NSString::from_str(t("Cancel")));
+        alert.setAccessoryView(Some(&content));
+        if alert.runModal() != NSAlertFirstButtonReturn {
+            return None;
+        }
+        let [emails, phones, cards, keys, faces] =
+            rows.map(|(_, switch)| switch.state() == NSControlStateValueOn);
+        let words = words.stringValue().to_string();
+        let words = words.split(',').map(|word| word.trim().to_string());
+        Some(Wanted {
+            emails,
+            phones,
+            cards,
+            keys,
+            faces,
+            words: words.filter(|word| !word.is_empty()).collect(),
+        })
+    }
+
+    /// Looks for something in the video, which takes a while. Only one search runs at a time, and
+    /// asking for another one ends it.
+    fn search(
+        &self,
+        run: impl FnOnce(&dyn Fn(f32) -> bool) -> Result<Option<Vec<Found>>, String> + Send + 'static,
+        done: impl FnOnce(&Self, Vec<Found>) + Send + 'static,
+    ) {
+        self.stop_search();
+        let stop = Arc::new(AtomicBool::new(false));
+        *self.ivars().search.borrow_mut() = Some(stop.clone());
+        // macOS prepares its text recognition the first time, and says nothing meanwhile.
+        self.say(t("Preparing… The first time takes about a minute."));
+        let id = self.id();
+        std::thread::spawn(move || {
+            let shown = std::cell::Cell::new(0);
+            let progress = |part: f32| {
+                let percent = (part * 100.0) as u32;
+                let is_wanted = !stop.load(Ordering::Relaxed);
+                if is_wanted && percent > shown.replace(percent) {
+                    on_main(id, move |studio| {
+                        let percent = percent.to_string();
+                        studio.say(&fill(t("Looking through the video… {} %"), &[&percent]));
+                    });
+                }
+                is_wanted
+            };
+            let result = run(&progress);
+            on_main(id, move |studio| {
+                // Stopped by another search, or by closing the editor.
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                studio.ivars().search.take();
+                match result {
+                    Ok(found) => done(studio, found.unwrap_or_default()),
+                    Err(reason) => studio.say(&sentence(&reason)),
+                }
+            });
+        });
+    }
+
+    fn stop_search(&self) {
+        if let Some(stop) = self.ivars().search.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Covers everything that was found.
+    fn take_masks(&self, found: Vec<Found>) {
+        if found.is_empty() {
+            return self.say(t("Nothing was found. Watch the video to be sure."));
+        }
+        let count = found.len().to_string();
+        self.change(|scene| {
+            scene.marks.extend(found.into_iter().map(|found| Mark {
+                start: found.start,
+                end: found.end,
+                shape: new_mask(found, Cover::Blur, 0.6),
+            }));
+        });
+        self.select(Selection::Mark(self.scene().marks.len() - 1));
+        self.say(&fill(
+            t("Added {} masks. Watch the whole video before you share it."),
+            &[&count],
+        ));
+    }
+
+    /// Replaces a mask that stays by one that follows. What it follows can be gone for a while,
+    /// and each time that it can be seen gets a mask of its own.
+    fn take_track(&self, old: &Mark, found: Vec<Found>, start: f64) {
+        let number = self.scene().marks.iter().position(|mark| mark == old);
+        let Some(number) = number.filter(|_| !found.is_empty()) else {
+            return self.say(t(
+                "This cannot be followed. Make the mask fit tightly around it.",
+            ));
+        };
+        self.change(|scene| {
+            let masks = found.into_iter().map(|found| {
+                let found = found.later(start);
+                let mut shape = old.shape.clone();
+                let (from, to) = (found.start, found.end);
+                if let Shape::Mask { area, track, .. } = &mut shape {
+                    *area = found.track[0].area;
+                    *track = Arc::new(found.track);
+                }
+                Mark {
+                    start: from,
+                    end: to,
+                    shape,
+                }
+            });
+            scene.marks.splice(number..=number, masks);
+        });
+        self.select(Selection::Mark(number));
+        self.say(t(
+            "The mask follows now. Watch the whole video before you share it.",
+        ));
     }
 
     fn choose_files(&self, message: &str) -> Vec<PathBuf> {
@@ -1044,9 +1477,8 @@ impl Studio {
                 path: video.into(),
                 length,
             });
-            if look::adds_zooms() {
-                scene.zooms.extend(automatic_zooms(video, length, start));
-            }
+            let zooms = automatic_zooms(video, length, start, look::adds_zooms());
+            scene.zooms.extend(zooms);
         }
         let mut cuts = Cuts::new(self.cuts().parts(), &lengths);
         // The recording itself is the first one.
@@ -1136,7 +1568,7 @@ impl Studio {
         };
         let mark = |number: usize, handle| Drag::Mark {
             number,
-            before: scene.marks[number].shape.clone(),
+            before: scene.marks[number].shape.at(now),
             handle,
             from: at,
             space,
@@ -1145,7 +1577,7 @@ impl Studio {
         if let Selection::Mark(number) = self.selection()
             && scene.marks[number].is_shown(now)
         {
-            let handles = scene.marks[number].shape.handles(&space);
+            let handles = scene.marks[number].shape.at(now).handles(&space);
             let far = |handle: &[f32; 2]| {
                 let handle = self.on_stage(*handle);
                 (handle.x - point.x).hypot(handle.y - point.y)
@@ -1210,7 +1642,7 @@ impl Studio {
         let points: Vec<NSPoint> = match mark.as_ref().filter(|mark| mark.is_shown(now)) {
             Some(mark) => {
                 let space = self.ivars().preview.borrow().space();
-                let handles = mark.shape.handles(&space).into_iter();
+                let handles = mark.shape.at(now).handles(&space).into_iter();
                 handles.map(|handle| self.on_stage(handle)).collect()
             }
             None => Vec::new(),
@@ -1471,12 +1903,31 @@ impl Studio {
         };
         let selection = self.selection();
         let scene = ivars.scene.borrow();
-        views.panels.show(&scene, selection);
+        let contents = {
+            let preview = ivars.preview.borrow();
+            let part = match selection {
+                Selection::Part(i) => preview.cuts().parts().get(i),
+                _ => None,
+            };
+            let source = part.map(|part| preview.reel().at(part.start));
+            Contents {
+                has_facecam: preview.has_facecam(),
+                has_two_sounds: source.is_some_and(|source| source.sounds.is_some()),
+            }
+        };
+        views.panels.show(&scene, selection, contents);
+        let language = text_setting(SPOKEN).map(|code| lang::name_of(&code));
+        let language = language.as_deref().unwrap_or(t("Language of this Mac"));
+        views
+            .panels
+            .language
+            .setTitle(&NSString::from_str(language));
         let page = match selection {
             Selection::Nothing => ivars.tab.get(),
             Selection::Zoom(_) => panels::ZOOM_PAGE,
             Selection::Part(_) => panels::CLIP_PAGE,
             Selection::Sound(_) => panels::SOUND_PAGE,
+            Selection::Caption(_) => panels::CAPTION_PAGE,
             Selection::Note(_) => panels::NOTE_PAGE,
             Selection::Mark(i) => match scene.marks[i].shape {
                 Shape::Arrow { .. } => panels::ARROW_PAGE,
@@ -1573,6 +2024,7 @@ impl Studio {
     /// Ends everything that would go on without the editor.
     pub fn close(&self) {
         self.save();
+        self.stop_search();
         if let Some(stop) = &*self.ivars().export.borrow() {
             stop.store(true, Ordering::Relaxed);
         }
@@ -1678,6 +2130,7 @@ impl Studio {
 
     /// Shows the editor in `window`.
     pub fn launch(&self, window: &NSWindow) {
+        fonts::load();
         let views = self.ivars().views.get_or_init(|| self.build(window));
         self.add_menu();
         // SAFETY: `tick:` takes the link, which keeps `self` until the editor is closed.
@@ -1914,8 +2367,7 @@ impl Studio {
     fn build(&self, window: &NSWindow) -> Views {
         let mtm = self.mtm();
         let head = self.build_head();
-        let has_facecam = self.ivars().preview.borrow().has_facecam();
-        let panels = Panels::new(self, has_facecam, mtm);
+        let panels = Panels::new(self, mtm);
 
         // On the left: a button for each panel.
         let tabs: Vec<_> = panels::TABS
@@ -2038,6 +2490,11 @@ impl Studio {
         }
         let (top, bottom) = (all.topAnchor(), all.bottomAnchor());
         let (start, end) = (all.leadingAnchor(), all.trailingAnchor());
+        // Below the middle of the video, unless a long text on the left needs the space.
+        let middle = player
+            .centerXAnchor()
+            .constraintEqualToAnchor(&stage.centerXAnchor());
+        middle.setPriority(NSLayoutPriorityDefaultLow);
         let constraints = [
             head.row
                 .centerYAnchor()
@@ -2091,9 +2548,10 @@ impl Studio {
             stage
                 .bottomAnchor()
                 .constraintEqualToAnchor_constant(&player.topAnchor(), -8.0),
+            middle,
             player
-                .centerXAnchor()
-                .constraintEqualToAnchor(&stage.centerXAnchor()),
+                .leadingAnchor()
+                .constraintGreaterThanOrEqualToAnchor_constant(&left.trailingAnchor(), 12.0),
             player
                 .bottomAnchor()
                 .constraintEqualToAnchor_constant(&tracks.topAnchor(), -10.0),

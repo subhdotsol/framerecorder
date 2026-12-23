@@ -22,6 +22,11 @@ pub struct Part {
     /// 0 is silent, 1 is as loud as recorded.
     #[serde(default = "normal")]
     pub volume: f64,
+    /// The same for each of the two sounds, if they were recorded separately.
+    #[serde(default = "normal")]
+    pub microphone: f64,
+    #[serde(default = "normal")]
+    pub system: f64,
 }
 
 impl Part {
@@ -31,7 +36,14 @@ impl Part {
             end,
             speed: 1.0,
             volume: 1.0,
+            microphone: 1.0,
+            system: 1.0,
         }
+    }
+
+    /// Whether the sound as it was mixed while recording is not enough.
+    pub fn has_own_mix(self) -> bool {
+        self.microphone != self.system
     }
 
     /// Seconds of the finished video.
@@ -41,7 +53,12 @@ impl Part {
 
     /// Whether `next` goes on right where this one ends, so that nobody sees or hears a cut.
     fn is_continued_by(self, next: Self) -> bool {
-        next.start == self.end && next.speed == self.speed && next.volume == self.volume
+        let continued = Self {
+            start: self.end,
+            end: next.end,
+            ..self
+        };
+        next == continued
     }
 }
 
@@ -68,6 +85,8 @@ impl Cuts {
                 end: part.end.min(to),
                 speed: part.speed.clamp(*SPEEDS.start(), *SPEEDS.end()),
                 volume: part.volume.clamp(0.0, 2.0),
+                microphone: part.microphone.clamp(0.0, 2.0),
+                system: part.system.clamp(0.0, 2.0),
             };
             if part.length() >= SHORTEST / 2.0 {
                 cuts.parts.push(part);

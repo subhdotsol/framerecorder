@@ -13,7 +13,7 @@ use objc2_foundation::NSURL;
 use objc2_image_io::*;
 use objc2_metal::*;
 
-use crate::paint::{self, CaptionSpace, Texture};
+use crate::paint::{self, CaptionSpace, Text, Texture};
 use crate::render::Renderer;
 use crate::scene::{CaptionStyle, Color, PointerStyle};
 
@@ -48,9 +48,11 @@ impl Samples {
             width: f64::MAX,
             scale: 1.0,
         };
-        let words = ["Say", "it", "well"];
-        let device = self.renderer.device();
-        let (texture, _) = paint::caption(device, &words, Some(1), style, color, None, &space)?;
+        let text = Text {
+            spoken: Some(1),
+            ..Text::new("Say it well", style, color)
+        };
+        let (texture, _) = paint::caption(self.renderer.device(), &text, &space)?;
         image(&texture)
     }
 }

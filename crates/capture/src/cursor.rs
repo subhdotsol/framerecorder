@@ -8,6 +8,7 @@
 //! - `{"t":0.5,"x":10,"y":20}` is a move.
 //! - `{"t":0.5,"down":"left"}` and `{"t":0.6,"up":"left"}` are clicks, at the last position.
 //! - `{"t":0.5,"shape":"text"}` is a new pointer shape.
+//! - `{"t":0.5,"zoom":true}` is a place that the user wants a zoom to, at the last position.
 //!
 //! Nothing is logged during a pause.
 
@@ -88,6 +89,7 @@ fn write_log(file: File, shared: &Shared, stop: &AtomicBool, is_fixed: bool) -> 
     let mut presses = BUTTONS.map(|(_, down, _)| count(down));
     let mut releases = BUTTONS.map(|(_, _, up)| count(up));
     let (mut area, mut position, mut shape) = (None, None, None);
+    let mut marked = 0;
 
     for tick in 0_u32.. {
         if stop.load(Ordering::Relaxed) {
@@ -138,6 +140,12 @@ fn write_log(file: File, shared: &Shared, stop: &AtomicBool, is_fixed: bool) -> 
                 };
                 writeln!(file, r#"{{"t":{t:.4},"{kind}":"{button}"}}"#)?;
             }
+        }
+
+        let marks = shared.marks.load(Ordering::Relaxed);
+        if marks != marked {
+            writeln!(file, r#"{{"t":{t:.4},"zoom":true}}"#)?;
+            marked = marks;
         }
 
         if tick % SHAPE_TICKS == 0 {

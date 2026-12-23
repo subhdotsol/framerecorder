@@ -4,12 +4,12 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
-use editor::scene::{Pace, Scene};
+use editor::scene::Scene;
 use objc2_foundation::{NSString, NSUserDefaults};
 
-use crate::app::{setting, text_setting};
+use crate::app::setting;
 use crate::library;
-use crate::settings::{CINEMATIC, MOTION, NO_CONNECTED_ZOOMS};
+use crate::settings::{self, NO_CONNECTED_ZOOMS};
 
 /// Off by the user. New recordings get zooms unless this is set.
 pub const NO_ZOOMS: &str = "noAutomaticZooms";
@@ -43,6 +43,7 @@ pub fn apply(look: &Scene, scene: &mut Scene) {
     scene.sounds = own.sounds;
     scene.notes = own.notes;
     scene.marks = own.marks;
+    scene.facecam.file = own.facecam.file;
 }
 
 pub fn adds_zooms() -> bool {
@@ -52,11 +53,6 @@ pub fn adds_zooms() -> bool {
 
 /// Gives a new recording the movement that was chosen in the settings.
 pub fn set_movement(scene: &mut Scene) {
-    let is_cinematic = text_setting(MOTION).as_deref() == Some(CINEMATIC);
-    scene.pace = if is_cinematic {
-        Pace::Cinematic
-    } else {
-        Pace::Focused
-    };
+    scene.pace = settings::motion().pace;
     scene.connects_zooms = !setting(NO_CONNECTED_ZOOMS);
 }

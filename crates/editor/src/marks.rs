@@ -1,5 +1,8 @@
 //! Where arrows, pictures and masks are on the video, and how they are moved by hand.
 
+use std::sync::Arc;
+
+use crate::find::area_at;
 use crate::scene::{Mark, Point, Shape};
 
 /// Compared with the shorter side of the canvas.
@@ -185,7 +188,8 @@ impl Shape {
                 ];
                 *place = [0, 1].map(|i| middle[i] / space.canvas[i]);
             }
-            Self::Mask { area, .. } => {
+            Self::Mask { area, track, .. } => {
+                let old = *area;
                 let hold = handle.and_then(|i| HOLDS.get(i));
                 for i in [0, 1] {
                     let (first, last) = (area[i], area[i] + area[i + 2]);
@@ -204,9 +208,26 @@ impl Shape {
                     };
                     (area[i], area[i + 2]) = (first, last - first);
                 }
+                // Wherever it goes later, it is as much larger or further away there.
+                for seen in Arc::make_mut(track) {
+                    for i in 0..4 {
+                        seen.area[i] += area[i] - old[i];
+                    }
+                }
             }
         }
         new
+    }
+
+    /// The same at one moment of the reel. A mask that follows something is where that is then.
+    pub fn at(&self, time: f64) -> Self {
+        let mut now = self.clone();
+        if let Self::Mask { area, track, .. } = &mut now
+            && let Some(found) = area_at(track, time)
+        {
+            *area = found;
+        }
+        now
     }
 
     /// What is in front of what: pictures cover arrows, and arrows masks.
@@ -229,7 +250,7 @@ impl Mark {
 pub fn mark_at(marks: &[Mark], time: f64, at: Point, space: &Space) -> Option<usize> {
     let marks = marks.iter().enumerate();
     marks
-        .filter(|(_, mark)| mark.is_shown(time) && mark.shape.is_at(at, space))
+        .filter(|(_, mark)| mark.is_shown(time) && mark.shape.at(time).is_at(at, space))
         .max_by_key(|(number, mark)| (mark.shape.layer(), *number))
         .map(|(number, _)| number)
 }
@@ -254,6 +275,7 @@ mod tests {
             strength: 0.5,
             color: [0.0; 3],
             roundness: 0.0,
+            track: Arc::default(),
         }
     }
 
@@ -309,6 +331,29 @@ mod tests {
         near(&area(small), &[0.79, 0.59, 0.01, 0.01]);
         let wide = old.dragged(Some(5), [0.0, 0.0], [0.4, 0.9], &SPACE);
         near(&area(wide), &[0.7, 0.4, 0.2, 0.2]);
+    }
+
+    #[test]
+    fn a_mask_that_follows_something_is_moved_everywhere() {
+        let mut shape = mask([0.0, 0.0, 1.0, 1.0]);
+        let seen = |time, y| crate::find::Seen {
+            time,
+            area: [0.6, y, 0.1, 0.1],
+        };
+        if let Shape::Mask { track, .. } = &mut shape {
+            *track = Arc::new(vec![seen(0.0, 0.2), seen(1.0, 0.2), seen(1.1, 0.5)]);
+        }
+        let area = |shape: &Shape, time| match shape.at(time) {
+            Shape::Mask { area, .. } => area,
+            _ => unreachable!(),
+        };
+        near(&area(&shape, 0.5), &[0.6, 0.2, 0.1, 0.1]);
+        // On its way, all of the way is hidden.
+        near(&area(&shape, 1.05), &[0.6, 0.2, 0.1, 0.4]);
+        near(&area(&shape, 9.0), &[0.6, 0.5, 0.1, 0.1]);
+        let moved = shape.at(0.5).dragged(None, [0.2, 0.2], [0.4, 0.4], &SPACE);
+        near(&area(&moved, 0.5), &[0.65, 0.3, 0.1, 0.1]);
+        near(&area(&moved, 9.0), &[0.65, 0.6, 0.1, 0.1]);
     }
 
     #[test]

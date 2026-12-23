@@ -45,7 +45,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut scene = scene.unwrap_or_default();
     let length = media::video_length(video).ok_or("the recording cannot be played")?;
     if has_zooms && scene.zooms.is_empty() {
-        scene.zooms = suggest_zooms(&Log::read(video)?, length.as_secs_f64());
+        scene.zooms = suggest_zooms(&Log::read(video)?, length.as_secs_f64(), true);
     }
     println!("{} zooms", scene.zooms.len());
     let start = Instant::now();

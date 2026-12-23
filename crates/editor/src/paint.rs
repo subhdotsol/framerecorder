@@ -4,9 +4,9 @@
 use std::path::Path;
 use std::ptr::NonNull;
 
-use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{AnyThread, msg_send};
 use objc2_app_kit::*;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
@@ -16,7 +16,7 @@ use objc2_core_graphics::{
 use objc2_foundation::{NSDictionary, NSNumber, NSString};
 use objc2_metal::*;
 
-use crate::scene::{CaptionStyle, Color, Point, PointerStyle};
+use crate::scene::{Align, CaptionStyle, Color, Point, PointerStyle};
 
 pub type Device = ProtocolObject<dyn MTLDevice>;
 pub type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
@@ -146,9 +146,19 @@ pub fn pointer(
     const EDGE: f64 = 2.0;
     const TOUCH: f64 = 30.0;
     const DOT: f64 = 16.0;
+    const RING: f64 = 24.0;
+    const TARGET: f64 = 28.0;
+    // Only the arrow is ours. A text cursor or a hand says more than the style.
+    if shape == "arrow"
+        && let Some(arrow) = Arrow::of(style, color)
+    {
+        return own_arrow(device, &arrow, scale);
+    }
     let round = match style {
         PointerStyle::Touch => Some(TOUCH),
         PointerStyle::Dot => Some(DOT),
+        PointerStyle::Ring => Some(RING),
+        PointerStyle::Target => Some(TARGET),
         _ => None,
     };
     let cursor = system_pointer(shape);
@@ -184,7 +194,37 @@ pub fn pointer(
             height - 2.0 * edge * unit,
         );
         match style {
-            PointerStyle::System => image.drawInRect(whole),
+            PointerStyle::Ring => {
+                let edge = 3.0 * unit;
+                let circle = rect(edge, edge, width - 2.0 * edge, height - 2.0 * edge);
+                let circle = NSBezierPath::bezierPathWithOvalInRect(circle);
+                NSColor::colorWithWhite_alpha(1.0, 0.95).setStroke();
+                circle.setLineWidth(5.0 * unit);
+                circle.stroke();
+                srgb(color, 1.0).setStroke();
+                circle.setLineWidth(2.6 * unit);
+                circle.stroke();
+            }
+            PointerStyle::Target => {
+                let middle = width / 2.0;
+                // White around it, so that it can be seen on everything.
+                for (color, thick, short) in [
+                    (NSColor::colorWithWhite_alpha(1.0, 0.95), 4.0, 1.0),
+                    (srgb(color, 1.0), 1.8, 2.0),
+                ] {
+                    color.setFill();
+                    let (thick, short) = (thick * unit, short * unit);
+                    let long = width - 2.0 * short;
+                    NSRectFill(rect(short, middle - thick / 2.0, long, thick));
+                    NSRectFill(rect(middle - thick / 2.0, short, thick, long));
+                }
+            }
+            PointerStyle::System
+            | PointerStyle::Rounded
+            | PointerStyle::Colored
+            | PointerStyle::Light
+            | PointerStyle::Classic
+            | PointerStyle::Pixel => image.drawInRect(whole),
             PointerStyle::Bold => {
                 // White copies all around, and the pointer itself on top.
                 for step in 0..24 {
@@ -238,12 +278,147 @@ pub fn pointer(
     })
 }
 
+/// An arrow that is drawn here: its corners in points from the top left, where it points at.
+struct Arrow {
+    corners: &'static [(f64, f64)],
+    fill: Retained<NSColor>,
+    edge: Retained<NSColor>,
+    /// How thick the edge is, and how round the corners are.
+    width: f64,
+    is_round: bool,
+}
+
+/// Points around all arrows, for their edges and their shadow.
+const ARROW_ROOM: f64 = 4.0;
+
+impl Arrow {
+    fn of(style: PointerStyle, color: Color) -> Option<Self> {
+        const PLAIN: [(f64, f64); 4] = [(0.0, 0.0), (15.5, 6.4), (8.6, 8.8), (5.9, 15.8)];
+        const TAIL: [(f64, f64); 7] = [
+            (0.0, 0.0),
+            (0.0, 17.0),
+            (3.9, 13.3),
+            (6.6, 19.4),
+            (9.4, 18.1),
+            (6.8, 12.2),
+            (12.1, 12.2),
+        ];
+        // Steps of a point and a half, from the top and then back up along the left side.
+        const SQUARES: [(f64, f64); 24] = {
+            const S: f64 = 1.6;
+            [
+                (0.0, 0.0),
+                (S, 0.0),
+                (S, S),
+                (2.0 * S, S),
+                (2.0 * S, 2.0 * S),
+                (3.0 * S, 2.0 * S),
+                (3.0 * S, 3.0 * S),
+                (4.0 * S, 3.0 * S),
+                (4.0 * S, 4.0 * S),
+                (5.0 * S, 4.0 * S),
+                (5.0 * S, 5.0 * S),
+                (6.0 * S, 5.0 * S),
+                (6.0 * S, 6.0 * S),
+                (7.0 * S, 6.0 * S),
+                (7.0 * S, 7.0 * S),
+                (4.0 * S, 7.0 * S),
+                (4.0 * S, 8.0 * S),
+                (3.0 * S, 8.0 * S),
+                (3.0 * S, 9.0 * S),
+                (2.0 * S, 9.0 * S),
+                (2.0 * S, 10.0 * S),
+                (S, 10.0 * S),
+                (S, 11.0 * S),
+                (0.0, 11.0 * S),
+            ]
+        };
+        let (white, black) = (NSColor::whiteColor(), NSColor::blackColor());
+        let (corners, fill, edge, width, is_round): (&'static [_], _, _, _, _) = match style {
+            PointerStyle::Rounded => (&PLAIN, black, white, 3.0, true),
+            PointerStyle::Colored => (&PLAIN, srgb(color, 1.0), white, 3.0, true),
+            PointerStyle::Light => (&PLAIN, white, black, 2.0, true),
+            PointerStyle::Classic => (&TAIL, white, black, 1.6, false),
+            PointerStyle::Pixel => (&SQUARES, white, black, 2.6, false),
+            _ => return None,
+        };
+        Some(Self {
+            corners,
+            fill,
+            edge,
+            width,
+            is_round,
+        })
+    }
+}
+
+fn own_arrow(device: &Device, arrow: &Arrow, scale: f64) -> Option<PointerImage> {
+    let longest = |side: fn(&(f64, f64)) -> f64| arrow.corners.iter().map(side).fold(0.0, f64::max);
+    let size = CGSize::new(
+        longest(|corner| corner.0) + 2.0 * ARROW_ROOM,
+        longest(|corner| corner.1) + 2.0 * ARROW_ROOM,
+    );
+    let pixels = |points: f64| ((points * scale).ceil() as usize).clamp(1, 1024);
+    let (width, height) = (pixels(size.width), pixels(size.height));
+    let levels = width.max(height).ilog2() as usize + 1;
+    let texture = paint(device, (width, height), levels, || {
+        let unit = width as f64 / size.width;
+        let path = NSBezierPath::bezierPath();
+        for (i, (x, y)) in arrow.corners.iter().enumerate() {
+            let at = CGPoint::new(
+                (x + ARROW_ROOM) * unit,
+                height as f64 - (y + ARROW_ROOM) * unit,
+            );
+            if i == 0 {
+                path.moveToPoint(at);
+            } else {
+                path.lineToPoint(at);
+            }
+        }
+        path.closePath();
+        let join = if arrow.is_round {
+            NSLineJoinStyle::Round
+        } else {
+            NSLineJoinStyle::Miter
+        };
+        path.setLineJoinStyle(join);
+        NSGraphicsContext::saveGraphicsState_class();
+        let shadow = NSShadow::new();
+        shadow.setShadowColor(Some(&NSColor::colorWithWhite_alpha(0.0, 0.35)));
+        shadow.setShadowBlurRadius(1.5 * unit);
+        shadow.setShadowOffset(CGSize::new(0.0, -0.8 * unit));
+        shadow.set();
+        arrow.edge.setStroke();
+        path.setLineWidth(arrow.width * unit);
+        path.stroke();
+        NSGraphicsContext::restoreGraphicsState_class();
+        arrow.fill.setFill();
+        path.fill();
+        if arrow.is_round {
+            // Rounds the corners of the inside as well.
+            arrow.fill.setStroke();
+            path.setLineWidth(0.8 * unit);
+            path.stroke();
+        }
+    })?;
+    Some(PointerImage {
+        texture,
+        size: [size.width as f32, size.height as f32],
+        tip: [
+            (ARROW_ROOM / size.width) as f32,
+            (ARROW_ROOM / size.height) as f32,
+        ],
+    })
+}
+
 fn srgb([r, g, b]: Color, alpha: f64) -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(r.into(), g.into(), b.into(), alpha)
 }
 
 /// How a caption style is drawn. Colors are white, gray, or the one that the user chose.
 struct Look {
+    /// A font of macOS, instead of its own one.
+    family: Option<&'static str>,
     design: Option<&'static NSFontDescriptorSystemDesign>,
     weight: f64,
     is_upper: bool,
@@ -260,6 +435,8 @@ struct Look {
     /// Around each letter, compared with the size of the text.
     edge: f64,
     glow: Option<Retained<NSColor>>,
+    /// The same only for the spoken word.
+    spark: Option<Retained<NSColor>>,
 }
 
 impl Look {
@@ -279,6 +456,7 @@ impl Look {
             )
         };
         let plain = Self {
+            family: None,
             design: None,
             weight: semibold,
             is_upper: false,
@@ -290,6 +468,7 @@ impl Look {
             page: None,
             edge: 0.0,
             glow: None,
+            spark: None,
         };
         match style {
             CaptionStyle::Classic => Self {
@@ -354,16 +533,160 @@ impl Look {
                 page: Some(dark(0.8)),
                 ..plain
             },
+            CaptionStyle::Bubble => Self {
+                design: Some(rounded),
+                page: Some(chosen),
+                ..plain
+            },
+            CaptionStyle::Ribbon => Self {
+                weight: black,
+                text: dark(0.9),
+                spoken: dark(0.9),
+                page: Some(chosen),
+                ..plain
+            },
+            CaptionStyle::Headline => Self {
+                weight: black,
+                is_upper: true,
+                size: 1.25,
+                spoken: chosen,
+                page: Some(dark(1.0)),
+                ..plain
+            },
+            CaptionStyle::Shout => Self {
+                weight: black,
+                is_upper: true,
+                size: 1.4,
+                marker: Some(chosen),
+                edge: 0.09,
+                ..plain
+            },
+            CaptionStyle::Poster => Self {
+                family: Some("Impact"),
+                is_upper: true,
+                size: 1.9,
+                spoken: chosen,
+                edge: 0.06,
+                ..plain
+            },
+            CaptionStyle::Duo => Self {
+                weight: black,
+                size: 1.15,
+                later: Some(NSColor::colorWithWhite_alpha(0.75, 0.55)),
+                glow: Some(dark(0.85)),
+                ..plain
+            },
+            CaptionStyle::Big => Self {
+                design: Some(rounded),
+                weight: black,
+                size: 2.1,
+                spoken: chosen,
+                later: Some(NSColor::clearColor()),
+                edge: 0.07,
+                ..plain
+            },
+            CaptionStyle::Spark => Self {
+                weight: black,
+                size: 1.15,
+                text: NSColor::colorWithWhite_alpha(1.0, 0.9),
+                spoken: chosen.clone(),
+                spark: Some(chosen),
+                glow: Some(dark(0.85)),
+                ..plain
+            },
+            CaptionStyle::Handwritten => Self {
+                family: Some("Bradley Hand"),
+                size: 1.45,
+                spoken: chosen,
+                glow: Some(dark(0.9)),
+                ..plain
+            },
+            CaptionStyle::Chalk => Self {
+                family: Some("Chalkduster"),
+                size: 1.1,
+                page: Some(NSColor::colorWithSRGBRed_green_blue_alpha(
+                    0.13, 0.25, 0.2, 0.95,
+                )),
+                ..plain
+            },
+            CaptionStyle::Comic => Self {
+                family: Some("Chalkboard SE"),
+                weight: black,
+                size: 1.2,
+                spoken: chosen,
+                edge: 0.08,
+                ..plain
+            },
+            CaptionStyle::Retro => {
+                let brown = NSColor::colorWithSRGBRed_green_blue_alpha(0.25, 0.15, 0.08, 1.0);
+                Self {
+                    family: Some("American Typewriter"),
+                    text: brown.clone(),
+                    spoken: brown,
+                    page: Some(NSColor::colorWithSRGBRed_green_blue_alpha(
+                        0.96, 0.9, 0.77, 0.96,
+                    )),
+                    ..plain
+                }
+            }
+            CaptionStyle::Elegant => Self {
+                family: Some("Didot"),
+                weight: medium,
+                size: 1.25,
+                glow: Some(dark(0.85)),
+                ..plain
+            },
+            CaptionStyle::Terminal => {
+                let green =
+                    |alpha| NSColor::colorWithSRGBRed_green_blue_alpha(0.3, 1.0, 0.45, alpha);
+                Self {
+                    design: Some(mono),
+                    text: green(1.0),
+                    spoken: green(1.0),
+                    later: Some(green(0.3)),
+                    page: Some(dark(0.88)),
+                    ..plain
+                }
+            }
+            CaptionStyle::Quiet => Self {
+                weight: medium,
+                size: 0.8,
+                page: Some(dark(0.5)),
+                ..plain
+            },
         }
     }
 
-    fn font(&self, size: f64) -> Retained<NSFont> {
-        let font = NSFont::systemFontOfSize_weight(size, self.weight);
-        let design = self.design.and_then(|design| {
-            let descriptor = font.fontDescriptor().fontDescriptorWithDesign(design)?;
-            NSFont::fontWithDescriptor_size(&descriptor, size)
+    fn font(&self, size: f64, text: &Text) -> Retained<NSFont> {
+        let own = text.font.or(self.family);
+        // SAFETY: a constant.
+        let is_bold = self.weight > unsafe { NSFontWeightMedium };
+        let font = own.and_then(|family| font_of(family, size, is_bold));
+        let font = font.unwrap_or_else(|| {
+            // SAFETY: a constant.
+            let weight = if text.bold {
+                self.weight.max(unsafe { NSFontWeightHeavy })
+            } else {
+                self.weight
+            };
+            let font = NSFont::systemFontOfSize_weight(size, weight);
+            let design = self.design.and_then(|design| {
+                let descriptor = font.fontDescriptor().fontDescriptorWithDesign(design)?;
+                NSFont::fontWithDescriptor_size(&descriptor, size)
+            });
+            design.unwrap_or(font)
         });
-        design.unwrap_or(font)
+        if !(text.bold || text.italic) {
+            return font;
+        }
+        let mut wanted = font.fontDescriptor().symbolicTraits();
+        if text.bold {
+            wanted |= NSFontDescriptorSymbolicTraits::TraitBold;
+        }
+        if text.italic {
+            wanted |= NSFontDescriptorSymbolicTraits::TraitItalic;
+        }
+        with_traits(&font.fontDescriptor(), wanted, size).unwrap_or(font)
     }
 
     fn attributes(
@@ -371,6 +694,7 @@ impl Look {
         font: &NSFont,
         color: &NSColor,
         edge: bool,
+        glow: Option<&NSColor>,
     ) -> Retained<NSDictionary<NSString, AnyObject>> {
         let mut keys: Vec<&NSString> = Vec::new();
         let mut values: Vec<&AnyObject> = Vec::new();
@@ -389,7 +713,7 @@ impl Look {
                 keys.extend([NSStrokeWidthAttributeName, NSStrokeColorAttributeName]);
                 values.extend([&*width as &AnyObject, &*black]);
             }
-            if let Some(glow) = &self.glow {
+            if let Some(glow) = glow {
                 shadow.setShadowColor(Some(glow));
                 shadow.setShadowBlurRadius(size * 0.35);
                 shadow.setShadowOffset(CGSize::ZERO);
@@ -410,51 +734,136 @@ pub struct CaptionSpace {
     pub scale: f64,
 }
 
-/// Draws `words` in as many lines as they need. `spoken` is the number of the current one, `color`
-/// is for marking it, and `text` for all others if the style should not decide.
-pub fn caption(
-    device: &Device,
-    words: &[&str],
-    spoken: Option<usize>,
-    style: CaptionStyle,
-    color: Color,
-    text: Option<Color>,
-    space: &CaptionSpace,
-) -> Option<(Texture, [f32; 2])> {
-    let mut look = Look::of(style, color);
-    if let Some(text) = text {
-        look.text = srgb(text, 1.0);
+/// A font of this family. Nothing if this Mac does not have it.
+fn font_of(family: &str, size: f64, is_bold: bool) -> Option<Retained<NSFont>> {
+    let family = NSString::from_str(family);
+    // SAFETY: a constant, with the type that AppKit documents for it.
+    let attributes = unsafe {
+        let family: &AnyObject = &family;
+        NSDictionary::from_slices(&[NSFontFamilyAttribute], &[family])
+    };
+    // SAFETY: see above.
+    let descriptor =
+        unsafe { NSFontDescriptor::fontDescriptorWithFontAttributes(Some(&attributes)) };
+    let descriptor = descriptor.matchingFontDescriptorWithMandatoryKeys(Some(
+        // SAFETY: a constant.
+        &objc2_foundation::NSSet::from_slice(&[unsafe { NSFontFamilyAttribute }]),
+    ))?;
+    let font = NSFont::fontWithDescriptor_size(&descriptor, size)?;
+    if !is_bold {
+        return Some(font);
     }
-    let size = (space.side * TEXT_SIZE * space.scale * look.size).max(4.0);
-    let font = look.font(size);
-    let plain = look.attributes(&font, &look.text, false);
-    let words: Vec<_> = words
-        .iter()
-        .map(|word| {
-            let word = if look.is_upper {
-                word.to_uppercase()
-            } else {
-                (*word).into()
-            };
-            let word = NSString::from_str(&word);
-            // SAFETY: attributes with the types that AppKit documents for them.
-            let width = unsafe { word.sizeWithAttributes(Some(&plain)) }.width;
-            (word, width)
-        })
-        .collect();
-    let gap = size * if look.marker.is_some() { 0.34 } else { 0.27 };
-    // Each line is a range of words and its width.
-    let mut lines: Vec<(std::ops::Range<usize>, f64)> = Vec::new();
-    for (i, (_, width)) in words.iter().enumerate() {
-        match lines.last_mut() {
-            Some((range, long)) if *long + gap + width <= space.width => {
-                range.end = i + 1;
-                *long += gap + width;
-            }
-            _ => lines.push((i..i + 1, *width)),
+    let bold = with_traits(&descriptor, NSFontDescriptorSymbolicTraits::TraitBold, size);
+    // Only if the family has one, because macOS would take another family instead.
+    let is_same = |other: &NSFont| other.familyName() == font.familyName();
+    Some(bold.filter(|bold| is_same(bold)).unwrap_or(font))
+}
+
+/// A bold or italic version of a font. Nothing if there is none.
+fn with_traits(
+    descriptor: &NSFontDescriptor,
+    traits: NSFontDescriptorSymbolicTraits,
+    size: f64,
+) -> Option<Retained<NSFont>> {
+    // Unlike its header says, this returns nothing for a font without them.
+    // SAFETY: the method takes these traits and returns a descriptor or nothing.
+    let descriptor: Option<Retained<NSFontDescriptor>> =
+        unsafe { msg_send![descriptor, fontDescriptorWithSymbolicTraits: traits] };
+    NSFont::fontWithDescriptor_size(&*descriptor?, size)
+}
+
+/// What to write, and how.
+#[derive(Clone, Copy)]
+pub struct Text<'a> {
+    pub text: &'a str,
+    /// The number of the word that is spoken now.
+    pub spoken: Option<usize>,
+    pub style: CaptionStyle,
+    /// For what a style marks.
+    pub color: Color,
+    /// For all other words, if the style should not decide.
+    pub plain: Option<Color>,
+    /// The family of the font, if the style should not decide.
+    pub font: Option<&'a str>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underlined: bool,
+    pub align: Align,
+}
+
+impl<'a> Text<'a> {
+    pub fn new(text: &'a str, style: CaptionStyle, color: Color) -> Self {
+        Self {
+            text,
+            spoken: None,
+            style,
+            color,
+            plain: None,
+            font: None,
+            bold: false,
+            italic: false,
+            underlined: false,
+            align: Align::Center,
         }
     }
-    let longest = lines.iter().map(|(_, long)| *long).fold(0.0, f64::max);
+}
+
+/// Some words next to each other.
+struct Line {
+    words: std::ops::Range<usize>,
+    width: f64,
+}
+
+/// Draws a text in as many lines as it needs.
+pub fn caption(device: &Device, text: &Text, space: &CaptionSpace) -> Option<(Texture, [f32; 2])> {
+    let mut look = Look::of(text.style, text.color);
+    if let Some(plain) = text.plain {
+        look.text = srgb(plain, 1.0);
+    }
+    let size = (space.side * TEXT_SIZE * space.scale * look.size).max(4.0);
+    let font = look.font(size, text);
+    let glow = look.glow.as_deref();
+    let plain = look.attributes(&font, &look.text, false, glow);
+    let gap = size * if look.marker.is_some() { 0.34 } else { 0.27 };
+    let mut words: Vec<(Retained<NSString>, f64)> = Vec::new();
+    let mut lines: Vec<Line> = Vec::new();
+    for row in text.text.lines() {
+        // Every row of the text is on a line of its own, also an empty one between two others.
+        let mut is_new = true;
+        for word in row.split_whitespace() {
+            let word = if look.is_upper {
+                NSString::from_str(&word.to_uppercase())
+            } else {
+                NSString::from_str(word)
+            };
+            // SAFETY: attributes with the types that AppKit documents for them.
+            let width = unsafe { word.sizeWithAttributes(Some(&plain)) }.width;
+            let number = words.len();
+            words.push((word, width));
+            match lines.last_mut() {
+                Some(line) if !is_new && line.width + gap + width <= space.width => {
+                    line.words.end = number + 1;
+                    line.width += gap + width;
+                }
+                _ => lines.push(Line {
+                    words: number..number + 1,
+                    width,
+                }),
+            }
+            is_new = false;
+        }
+        if is_new && !lines.is_empty() {
+            let end = words.len();
+            lines.push(Line {
+                words: end..end,
+                width: 0.0,
+            });
+        }
+    }
+    if words.is_empty() {
+        return None;
+    }
+    let longest = lines.iter().map(|line| line.width).fold(0.0, f64::max);
     let line = (font.ascender() - font.descender()).ceil() + size * 0.12;
     // Also has to hold the glow and the marker.
     let (side, top) = (size * 0.7, size * 0.42);
@@ -473,19 +882,43 @@ pub fn caption(
         if let Some(page) = &look.page {
             round(rect(0.0, 0.0, width, height), size * 0.45, page);
         }
-        for (number, (range, long)) in lines.iter().enumerate() {
-            let mut x = (width - long) / 2.0;
+        for (number, row) in lines.iter().enumerate() {
+            let mut x = match text.align {
+                Align::Left => side,
+                Align::Center => (width - row.width) / 2.0,
+                Align::Right => width - side - row.width,
+            };
             // The origin is at the bottom.
             let y = height - top - line * (number + 1) as f64;
-            for i in range.clone() {
+            if text.underlined && row.width > 0.0 {
+                let thick = font.underlineThickness().max(size * 0.05);
+                let middle = y + size * 0.06 - font.descender() + font.underlinePosition();
+                let under = rect(x, middle - thick / 2.0, row.width, thick);
+                if look.edge > 0.0 {
+                    let more = look.edge * size;
+                    round(
+                        rect(
+                            under.origin.x - more,
+                            under.origin.y - more,
+                            row.width + 2.0 * more,
+                            thick + 2.0 * more,
+                        ),
+                        more,
+                        &NSColor::blackColor(),
+                    );
+                }
+                round(under, 0.0, &look.text);
+            }
+            for i in row.words.clone() {
                 let (word, long) = &words[i];
-                let is_later = spoken.is_some_and(|spoken| i > spoken);
-                let color = match (&look.later, spoken == Some(i)) {
+                let is_spoken = text.spoken == Some(i);
+                let is_later = text.spoken.is_some_and(|spoken| i > spoken);
+                let color = match (&look.later, is_spoken) {
                     (_, true) => &look.spoken,
                     (Some(later), false) if is_later => later,
                     _ => &look.text,
                 };
-                if let Some(marker) = look.marker.as_ref().filter(|_| spoken == Some(i)) {
+                if let Some(marker) = look.marker.as_ref().filter(|_| is_spoken) {
                     let more = size * 0.16;
                     round(
                         rect(x - more, y, long + 2.0 * more, line),
@@ -494,13 +927,17 @@ pub fn caption(
                     );
                 }
                 let at = CGPoint::new(x, y + size * 0.06);
+                let spark = look.spark.as_deref().filter(|_| is_spoken);
+                let glow = spark.or(glow);
                 // SAFETY: attributes with the types that AppKit documents for them.
                 unsafe {
-                    if look.edge > 0.0 {
-                        let edge = look.attributes(&font, color, true);
+                    // A word that is still to come has no edge either.
+                    let is_seen = color.alphaComponent() > 0.0;
+                    if look.edge > 0.0 && is_seen {
+                        let edge = look.attributes(&font, color, true, glow);
                         word.drawAtPoint_withAttributes(at, Some(&edge));
                     }
-                    let fill = look.attributes(&font, color, false);
+                    let fill = look.attributes(&font, color, false, glow);
                     word.drawAtPoint_withAttributes(at, Some(&fill));
                 }
                 x += long + gap;

@@ -12,13 +12,16 @@ use objc2_core_video::*;
 use objc2_foundation::NSString;
 use objc2_metal::*;
 
+use crate::find::{area_at, around};
 use crate::log::Log;
 use crate::marks::Space;
 use crate::motion::{Motion, View};
-use crate::paint::{self, CaptionSpace, Device, PointerImage, Texture};
+use crate::paint::{self, CaptionSpace, Device, PointerImage, Text, Texture};
 use crate::reel::Reel;
 use crate::samples::included_folder;
-use crate::scene::{Background, ClickEffect, Color, Cover, Mark, Note, Point, Scene, Shape};
+use crate::scene::{
+    Background, ClickEffect, Color, Cover, Entrance, Mark, Note, Point, Scene, Shape,
+};
 
 pub type Reason = String;
 type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
@@ -34,8 +37,7 @@ const POINTER_PRESS: f32 = 0.5;
 /// How far the pointer leans at most, in radians, and for one width per second.
 const LEAN: f32 = 0.6;
 const LEAN_SPEED: f32 = 0.5;
-/// Seconds that a click can be seen, and its size in points.
-const CLICK: f64 = 0.6;
+/// The size of a click in points.
 const CLICK_SIZE: f32 = 60.0;
 const HALO: Color = [1.0, 0.85, 0.25];
 /// The longest line of a text, compared with the width of the canvas.
@@ -47,8 +49,17 @@ const SOFT: f32 = 960.0;
 const MASK: (f32, f32) = (28.0, 62.0);
 /// The sides of the tip of an arrow, compared with its thickness and at most with its length.
 const TIP: (f32, f32) = (4.5, 0.5);
-/// Seconds in which a caption or a text appears.
+/// Seconds in which a caption or a text appears, and in which it moves to its place.
 const FADE: f64 = 0.12;
+const ENTER: f64 = 0.35;
+/// Seconds that the camera is open for each frame at full motion blur. Longer than a real one, or
+/// it would hardly be seen.
+const SHUTTER: f64 = 1.0 / 20.0;
+/// Movements of fewer pixels are not blurred, and longer ones are made of at most so many moments.
+const STILL: f32 = 1.5;
+const MOMENTS: f32 = 24.0;
+/// The longest smear of the pointer, compared with its size. A longer one could hardly be seen.
+const SMEAR: f32 = 1.2;
 
 /// The colors of our own wallpapers, from the top to the bottom.
 pub const WAVES: [[Color; 3]; 16] = [
@@ -138,7 +149,9 @@ pub struct Renderer {
     click: Pipeline,
     shadow: Pipeline,
     video: Pipeline,
+    video_moving: Pipeline,
     sprite: Pipeline,
+    sprite_moving: Pipeline,
     mask_color: Pipeline,
     mask_picture: Pipeline,
     arrow: Pipeline,
@@ -163,6 +176,73 @@ pub struct Renderer {
     space: Space,
 }
 
+/// What a camera would see of a movement in one frame.
+#[derive(Clone, Copy)]
+struct Shutter {
+    /// The moments when it opens and closes, and where the recording is then.
+    open: (f64, [f32; 4]),
+    close: (f64, [f32; 4]),
+}
+
+/// How a text is drawn while it comes and goes.
+struct Pose {
+    /// Compared with the height of the canvas.
+    offset: [f32; 2],
+    scale: f32,
+    opacity: f32,
+}
+
+impl Pose {
+    /// `edge` is how many seconds it has been there, or how many are left if that is less.
+    fn of(entrance: Entrance, edge: f64) -> Self {
+        let done = (edge / ENTER).clamp(0.0, 1.0) as f32;
+        // Quick at first, and then slower and slower.
+        let rest = (1.0 - done).powi(3);
+        let plain = Self {
+            offset: [0.0, 0.0],
+            scale: 1.0,
+            opacity: (edge / FADE).clamp(0.0, 1.0) as f32,
+        };
+        match entrance {
+            Entrance::None => Self {
+                opacity: 1.0,
+                ..plain
+            },
+            Entrance::Fade => plain,
+            Entrance::Rise => Self {
+                offset: [0.0, 0.06 * rest],
+                ..plain
+            },
+            Entrance::Drop => Self {
+                offset: [0.0, -0.06 * rest],
+                ..plain
+            },
+            Entrance::Slide => Self {
+                offset: [-0.12 * rest, 0.0],
+                ..plain
+            },
+            Entrance::Pop => {
+                // Goes past its size once, and comes back.
+                let swing = (done * std::f32::consts::PI * 1.5).cos();
+                Self {
+                    scale: 1.0 - 0.45 * swing * (1.0 - done).powi(2),
+                    ..plain
+                }
+            }
+        }
+    }
+
+    /// Moves a picture that is `size` large and belongs to `at`, the place of its corner.
+    fn area(&self, at: [f32; 2], size: [f32; 2], canvas: [f32; 2]) -> [f32; 4] {
+        let new = size.map(|side| side * self.scale);
+        let place = [0, 1].map(|i| {
+            // On whole pixels, which keeps the text sharp.
+            at[i].round() + (size[i] - new[i]) / 2.0 + (self.offset[i] * canvas[1]).round()
+        });
+        [place[0], place[1], new[0], new[1]]
+    }
+}
+
 /// The pictures that belong to one moment of the video.
 pub struct Pictures<'a> {
     pub screen: &'a CVPixelBuffer,
@@ -172,7 +252,11 @@ pub struct Pictures<'a> {
     pub turns: u8,
     /// Only the recording itself is cropped, and not what was added.
     pub is_cropped: bool,
-    pub facecam: Option<&'a CVPixelBuffer>,
+    /// The moment of the reel that the picture is from. While a video plays, that can be a little
+    /// earlier than the moment that is drawn.
+    pub moment: f64,
+    /// The picture of the camera, and the quarter turns that it needs.
+    pub facecam: Option<(&'a CVPixelBuffer, u8)>,
 }
 
 impl Renderer {
@@ -191,7 +275,9 @@ impl Renderer {
             click: pipeline("click")?,
             shadow: pipeline("shadow")?,
             video: pipeline("video")?,
+            video_moving: pipeline("video_moving")?,
             sprite: pipeline("sprite")?,
+            sprite_moving: pipeline("sprite_moving")?,
             mask_color: pipeline("mask_color")?,
             mask_picture: pipeline("mask_picture")?,
             arrow: pipeline("arrow")?,
@@ -244,6 +330,7 @@ impl Renderer {
             || old.pace != scene.pace
             || old.connects_zooms != scene.connects_zooms;
         // Working out all movement again is quick, but not needed for a new color.
+        let has_moved = has_moved || scene.pointer.returns && old.parts != scene.parts;
         if has_moved || old.pointer != scene.pointer {
             self.motion = Motion::new(&self.log, scene, length);
             self.pointers.clear();
@@ -307,14 +394,20 @@ impl Renderer {
         } else {
             [0.0, 0.0, 1.0, 1.0]
         };
-        let area = self.screen_area(canvas, [size[0] * crop[2], size[1] * crop[3]], view);
+        let shown = [size[0] * crop[2], size[1] * crop[3]];
+        let area = self.screen_area(canvas, shown, view);
+        let strength = self.scene.motion_blur;
+        let shutter = self.shutter(time, strength, canvas, shown);
+        let strength = self.scene.pointer.motion_blur;
+        let pointer_shutter = self.shutter(time, strength, canvas, shown);
         self.space = Space {
             canvas,
             area,
             crop,
             zoom: view.scale,
         };
-        self.soften(time, &commands, &screen, size)?;
+        let moment = pictures.moment;
+        self.soften(moment, &commands, &screen, size)?;
 
         let encoder = commands
             .renderCommandEncoderWithDescriptor(&pass(target))
@@ -322,12 +415,20 @@ impl Renderer {
         if let Some(backdrop) = &self.backdrop {
             draw(&encoder, &self.sprite, &whole(canvas), &[backdrop]);
         }
-        self.draw_screen(&encoder, canvas, (area, crop), view, &screen);
-        self.draw_masks(&encoder, time);
-        self.draw_pointer(&encoder, canvas, area, view, time);
+        self.draw_screen(&encoder, canvas, (area, crop), view, &screen, shutter);
+        self.draw_masks(&encoder, moment, shutter);
+        self.draw_pointer(&encoder, canvas, area, view, time, pointer_shutter);
         let facecam = pictures.facecam.filter(|_| self.scene.facecam.is_shown);
         let facecam = match facecam {
-            Some(picture) => Some((self.planes(picture, 0)?, picture_size(picture))),
+            Some((picture, turns)) => {
+                let [width, height] = picture_size(picture);
+                let size = if turns.is_multiple_of(2) {
+                    [width, height]
+                } else {
+                    [height, width]
+                };
+                Some((self.planes(picture, turns)?, size))
+            }
             None => None,
         };
         if let Some((planes, size)) = &facecam {
@@ -459,18 +560,13 @@ impl Renderer {
         self.caption = now.and_then(|(i, spoken)| {
             let caption = &self.scene.captions[i];
             // The text counts, because it may have been corrected.
-            let words: Vec<&str> = caption.text.split_whitespace().collect();
-            let has_times = words.len() == caption.words.len();
-            let spoken = spoken.filter(|_| has_times);
-            let (texture, size) = paint::caption(
-                &self.device,
-                &words,
-                spoken,
-                look.style,
-                look.color,
-                None,
-                &space,
-            )?;
+            let has_times = caption.text.split_whitespace().count() == caption.words.len();
+            let text = Text {
+                spoken: spoken.filter(|_| has_times),
+                font: look.font.as_deref(),
+                ..Text::new(&caption.text, look.style, look.color)
+            };
+            let (texture, size) = paint::caption(&self.device, &text, &space)?;
             Some((i, now.and_then(|(_, spoken)| spoken), texture, size))
         });
     }
@@ -498,8 +594,16 @@ impl Renderer {
     }
 
     fn prepare_notes(&mut self, time: f64) {
+        // Where and when it is seen makes no difference for its picture.
         let looks_same = |a: &Note, b: &Note| {
-            a.text == b.text && a.size == b.size && a.color == b.color && a.style == b.style
+            let moved = Note {
+                start: b.start,
+                end: b.end,
+                place: b.place,
+                entrance: b.entrance,
+                ..a.clone()
+            };
+            moved == *b
         };
         let mut made = Vec::new();
         for (i, note) in self.notes_at(time) {
@@ -512,16 +616,16 @@ impl Renderer {
                 width: f64::from(self.size.0) * NOTE_WIDTH,
                 scale: note.size.into(),
             };
-            let words: Vec<&str> = note.text.split_whitespace().collect();
-            let picture = paint::caption(
-                &self.device,
-                &words,
-                None,
-                note.style,
-                note.color,
-                Some(note.color),
-                &space,
-            );
+            let text = Text {
+                plain: Some(note.color),
+                font: note.font.as_deref(),
+                bold: note.bold,
+                italic: note.italic,
+                underlined: note.underlined,
+                align: note.align,
+                ..Text::new(&note.text, note.style, note.color)
+            };
+            let picture = paint::caption(&self.device, &text, &space);
             made.extend(picture.map(|(texture, size)| (i, (note.clone(), texture, size))));
         }
         self.notes.extend(made);
@@ -602,6 +706,26 @@ impl Renderer {
         ]
     }
 
+    /// Nothing while hardly anything moves.
+    fn shutter(
+        &self,
+        time: f64,
+        strength: f32,
+        canvas: [f32; 2],
+        shown: [f32; 2],
+    ) -> Option<Shutter> {
+        let strength = f64::from(strength.clamp(0.0, 1.0));
+        if strength == 0.0 {
+            return None;
+        }
+        let (open, close) = self.motion.shutter(time, SHUTTER * strength);
+        let place = |time| self.screen_area(canvas, shown, self.motion.view(time));
+        Some(Shutter {
+            open: (open, place(open)),
+            close: (close, place(close)),
+        })
+    }
+
     fn draw_screen(
         &self,
         encoder: &Encoder,
@@ -609,6 +733,7 @@ impl Renderer {
         (area, source): ([f32; 4], [f32; 4]),
         view: View,
         planes: &Planes,
+        shutter: Option<Shutter>,
     ) {
         let quad = Quad {
             area,
@@ -622,6 +747,27 @@ impl Renderer {
             ..Quad::default()
         };
         self.draw_shadow(encoder, &quad, self.scene.shadow, view.scale);
+        if let Some(shutter) = shutter {
+            let (from, to) = (shutter.open.1, shutter.close.1);
+            let way = longest_way(from, to);
+            if way >= STILL {
+                let moving = Quad {
+                    area: around(from, to),
+                    second: from,
+                    color: to,
+                    third: [
+                        planes.turns,
+                        self.scene.corner_radius.clamp(0.0, 0.5),
+                        0.0,
+                        0.0,
+                    ],
+                    softness: (way / 2.0).clamp(6.0, MOMENTS).round(),
+                    ..quad
+                };
+                let textures = planes.textures();
+                return draw(encoder, &self.video_moving, &moving, &textures.each_ref());
+            }
+        }
         draw(encoder, &self.video, &quad, &planes.textures().each_ref());
     }
 
@@ -650,6 +796,7 @@ impl Renderer {
         area: [f32; 4],
         view: View,
         time: f64,
+        shutter: Option<Shutter>,
     ) {
         let pointer = &self.scene.pointer;
         if !self.shows_pointer(time) {
@@ -675,17 +822,22 @@ impl Renderer {
             };
             draw(encoder, &self.click, &quad, &[]);
         };
-        let effect = match pointer.click {
-            ClickEffect::None => None,
-            ClickEffect::Ripple => Some(0.0),
-            ClickEffect::Pulse => Some(1.0),
-            ClickEffect::Burst => Some(2.0),
-        };
-        let click = self.motion.click(time).filter(|click| click.age < CLICK);
-        if let (Some(kind), Some(click)) = (effect, click.filter(|c| is_inside(c.point))) {
-            let side = CLICK_SIZE * pointer.click_size * unit;
-            let done = (click.age / CLICK) as f32;
-            circle(click.point, side, kind, pointer.click_color, 1.0, done);
+        let click = self.motion.click(time);
+        let look = click.map(|click| (click, pointer.click_of(click.button)));
+        if let Some((click, look)) = look.filter(|(click, _)| is_inside(click.point)) {
+            let kind = match look.effect {
+                ClickEffect::None => None,
+                ClickEffect::Ripple => Some(0.0),
+                ClickEffect::Pulse => Some(1.0),
+                ClickEffect::Burst => Some(2.0),
+                ClickEffect::Echo => Some(4.0),
+                ClickEffect::Glow => Some(5.0),
+            };
+            let done = click.age as f32 / look.seconds.max(0.05);
+            if let Some(kind) = kind.filter(|_| done < 1.0) {
+                let side = CLICK_SIZE * look.size * unit;
+                circle(click.point, side, kind, look.color, look.opacity, done);
+            }
         }
         let spot = self.motion.spot(time);
         let Some(spot) = spot.filter(|spot| spot.opacity > 0.0 && is_inside(spot.point)) else {
@@ -698,9 +850,11 @@ impl Renderer {
         let Some(Some(image)) = self.pointers.get(self.shape(time)) else {
             return;
         };
-        let press = 1.0 - POINTER_PRESS * pointer.press * self.motion.press(time);
+        let press = look.map_or(0.0, |(_, look)| look.press);
+        let press = 1.0 - POINTER_PRESS * press * self.motion.press(time);
         let size = image.size.map(|side| side * unit * pointer.size * press);
         let pivot = place(spot.point);
+        let angle = (spot.speed * LEAN_SPEED).clamp(-LEAN, LEAN) * pointer.sway;
         let quad = Quad {
             area: [
                 pivot[0] - image.tip[0] * size[0],
@@ -710,10 +864,40 @@ impl Renderer {
             ],
             canvas,
             opacity: spot.opacity,
-            angle: (spot.speed * LEAN_SPEED).clamp(-LEAN, LEAN) * pointer.sway,
+            angle,
             pivot,
             ..whole(canvas)
         };
+        if let Some(shutter) = shutter {
+            // From where it is now, in pixels.
+            let way = [shutter.open, shutter.close].map(|(time, area)| {
+                let point = self.motion.spot(time).map_or(spot.point, |spot| spot.point);
+                [0, 1].map(|i| area[i] + point[i] * area[i + 2] - pivot[i])
+            });
+            let length = |[from, to]: [[f32; 2]; 2]| (to[0] - from[0]).hypot(to[1] - from[1]);
+            let short = (SMEAR * size[0].max(size[1]) / length(way).max(STILL)).min(1.0);
+            let way = way.map(|at| at.map(|side| side * short));
+            let long = length(way);
+            if long >= STILL {
+                // The picture itself may lean, and the way does not lean with it.
+                let (sin, cos) = angle.sin_cos();
+                let own = way
+                    .map(|[x, y]| [(x * cos + y * sin) / size[0], (y * cos - x * sin) / size[1]]);
+                let reach = way
+                    .iter()
+                    .flatten()
+                    .fold(0.0, |far: f32, side| far.max(side.abs()));
+                let moving = Quad {
+                    second: [own[0][0], own[0][1], own[1][0], own[1][1]],
+                    softness: (long / 2.0).clamp(6.0, MOMENTS).round(),
+                    // Which of its smaller versions has the right size.
+                    kind: (image.texture.width() as f32 / size[0]).log2().max(0.0),
+                    grow: reach.ceil(),
+                    ..quad
+                };
+                return draw(encoder, &self.sprite_moving, &moving, &[&image.texture]);
+            }
+        }
         draw(encoder, &self.sprite, &quad, &[&image.texture]);
     }
 
@@ -739,14 +923,10 @@ impl Renderer {
             margin + room * facecam.place[i].clamp(0.0, 1.0)
         };
         // As much as possible of the middle of the picture, in the shape of the area.
-        let fit = (picture[0] / size[0]).min(picture[1] / size[1]);
+        let fit = (picture[0] / size[0]).min(picture[1] / size[1]) / facecam.closer.clamp(1.0, 8.0);
         let part = [size[0] * fit / picture[0], size[1] * fit / picture[1]];
-        let mut source = [
-            (1.0 - part[0]) / 2.0,
-            (1.0 - part[1]) / 2.0,
-            part[0],
-            part[1],
-        ];
+        let from = [0, 1].map(|i| (1.0 - part[i]) * facecam.focus[i].clamp(0.0, 1.0));
+        let mut source = [from[0], from[1], part[0], part[1]];
         if facecam.is_mirrored {
             source[0] += source[2];
             source[2] = -source[2];
@@ -760,6 +940,7 @@ impl Renderer {
             radius: facecam.roundness.clamp(0.0, 1.0) * shorter / 2.0,
             opacity: 1.0,
             kind: planes.matrix,
+            third: [planes.turns, 0.0, 0.0, 0.0],
             grow: 1.0,
             softness: softness * shorter / 3.0,
             ..Quad::default()
@@ -779,7 +960,10 @@ impl Renderer {
     }
 
     /// Masks come and go at once. While one fades, what it hides could be seen.
-    fn draw_masks(&self, encoder: &Encoder, time: f64) {
+    ///
+    /// What moves is smeared over all places where it was while the shutter was open, so a mask
+    /// covers all of them.
+    fn draw_masks(&self, encoder: &Encoder, time: f64, shutter: Option<Shutter>) {
         let space = &self.space;
         for mark in self.marks_at(time) {
             let Shape::Mask {
@@ -788,22 +972,41 @@ impl Renderer {
                 strength,
                 color,
                 roundness,
+                track,
             } = &mark.shape
             else {
                 continue;
             };
-            let from = space.pixels([area[0], area[1]]);
-            let to = space.pixels([area[0] + area[2], area[1] + area[3]]);
-            let size = [to[0] - from[0], to[1] - from[1]];
+            let area = area_at(track, time).unwrap_or(*area);
+            let place = |space: &Space| {
+                let from = space.pixels([area[0], area[1]]);
+                let to = space.pixels([area[0] + area[2], area[1] + area[3]]);
+                [from[0], from[1], to[0] - from[0], to[1] - from[1]]
+            };
+            let mut shown = place(space);
+            let shorter = shown[2].min(shown[3]);
+            let mut source = area;
+            // Where the recording itself can be seen.
+            let mut screen = space.area;
+            if let Some(shutter) = shutter {
+                for (_, area) in [shutter.open, shutter.close] {
+                    shown = around(shown, place(&Space { area, ..*space }));
+                    screen = around(screen, area);
+                }
+                let part = |x: f32, y: f32| [x / space.canvas[0], y / space.canvas[1]];
+                let from = space.to_recording(part(shown[0], shown[1]));
+                let to = space.to_recording(part(shown[0] + shown[2], shown[1] + shown[3]));
+                source = [from[0], from[1], to[0] - from[0], to[1] - from[1]];
+            }
             let [r, g, b] = *color;
             let quad = Quad {
-                area: [from[0], from[1], size[0], size[1]],
-                source: *area,
+                area: shown,
+                source,
                 color: [r, g, b, 1.0],
-                second: space.area,
+                second: screen,
                 third: [self.screen_radius(space.area), 0.0, 0.0, 0.0],
                 canvas: space.canvas,
-                radius: roundness.clamp(0.0, 1.0) * size[0].min(size[1]) / 2.0,
+                radius: roundness.clamp(0.0, 1.0) * shorter / 2.0,
                 grow: 1.0,
                 kind: if *cover == Cover::Pixels { 1.0 } else { 0.0 },
                 softness: MASK.0 + MASK.1 * strength.clamp(0.0, 1.0),
@@ -899,16 +1102,14 @@ impl Renderer {
             let Some((_, texture, [w, h])) = self.notes.get(&i) else {
                 continue;
             };
-            let edge = (time - note.start).min(note.end - time);
+            let pose = Pose::of(note.entrance, (time - note.start).min(note.end - time));
+            let at = [
+                canvas[0] * note.place[0] - w / 2.0,
+                canvas[1] * note.place[1] - h / 2.0,
+            ];
             let quad = Quad {
-                // On whole pixels, which keeps the text sharp.
-                area: [
-                    (canvas[0] * note.place[0] - w / 2.0).round(),
-                    (canvas[1] * note.place[1] - h / 2.0).round(),
-                    *w,
-                    *h,
-                ],
-                opacity: (edge / FADE).clamp(0.0, 1.0) as f32,
+                area: pose.area(at, [*w, *h], canvas),
+                opacity: pose.opacity,
                 ..whole(canvas)
             };
             draw(encoder, &self.sprite, &quad, &[texture]);
@@ -920,15 +1121,16 @@ impl Renderer {
             return;
         };
         let start = self.scene.captions.get(*number).map_or(0.0, |c| c.start);
+        let look = &self.scene.caption_look;
+        // The next one follows at once, so only its start moves.
+        let pose = Pose::of(look.entrance, time - start);
+        let at = [
+            (canvas[0] - w) / 2.0,
+            (canvas[1] - h) * look.place.clamp(0.0, 1.0),
+        ];
         let quad = Quad {
-            // On whole pixels, which keeps the text sharp.
-            area: [
-                ((canvas[0] - w) / 2.0).round(),
-                ((canvas[1] - h) * self.scene.caption_look.place.clamp(0.0, 1.0)).round(),
-                *w,
-                *h,
-            ],
-            opacity: ((time - start) / FADE).clamp(0.0, 1.0) as f32,
+            area: pose.area(at, [*w, *h], canvas),
+            opacity: pose.opacity,
             ..whole(canvas)
         };
         draw(encoder, &self.sprite, &quad, &[texture]);
@@ -1012,6 +1214,14 @@ impl Planes {
         [&self.luma, &self.chroma]
             .map(|plane| CVMetalTextureGetTexture(plane).expect("just created from a texture"))
     }
+}
+
+/// How far the corner that moves most gets from one place to another.
+fn longest_way(from: [f32; 4], to: [f32; 4]) -> f32 {
+    let corners = |[x, y, w, h]: [f32; 4]| [[x, y], [x + w, y + h], [x + w, y], [x, y + h]];
+    let pairs = corners(from).into_iter().zip(corners(to));
+    let ways = pairs.map(|(a, b)| (b[0] - a[0]).hypot(b[1] - a[1]));
+    ways.fold(0.0, f32::max)
 }
 
 /// A rectangle that covers the whole canvas and shows a whole picture.

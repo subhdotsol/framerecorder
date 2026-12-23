@@ -9,6 +9,7 @@ mod bubble;
 mod controller;
 mod crop;
 mod export;
+mod fonts;
 mod home;
 mod hotkey;
 mod lang;

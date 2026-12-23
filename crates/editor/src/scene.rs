@@ -4,10 +4,12 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::cuts::Part;
+use crate::find::Seen;
 
 /// A point in a picture: 0 is the left or top edge, 1 the right or bottom one.
 pub type Point = [f32; 2];
@@ -60,6 +62,20 @@ pub enum PointerStyle {
     Touch,
     /// A small dot in the color of the clicks.
     Dot,
+    /// An arrow with round corners.
+    Rounded,
+    /// The same in the color of the clicks.
+    Colored,
+    /// White with a thin dark edge.
+    Light,
+    /// With a tail, like on old computers.
+    Classic,
+    /// Made of large squares.
+    Pixel,
+    /// A circle around the place.
+    Ring,
+    /// Thin lines that cross at the place.
+    Target,
 }
 
 /// What a click looks like.
@@ -74,6 +90,55 @@ pub enum ClickEffect {
     Pulse,
     /// Short lines in all directions.
     Burst,
+    /// Two rings, one after the other.
+    Echo,
+    /// A soft light that goes out.
+    Glow,
+}
+
+/// What the click of one button looks like.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ClickLook {
+    pub effect: ClickEffect,
+    pub color: Color,
+    /// 1 is the usual size.
+    pub size: f32,
+    pub opacity: f32,
+    /// How long it can be seen.
+    pub seconds: f32,
+    /// How much the pointer is pressed down, from 0 to 1.
+    pub press: f32,
+}
+
+impl Default for ClickLook {
+    fn default() -> Self {
+        Self {
+            effect: ClickEffect::default(),
+            color: [0.23, 0.51, 0.96],
+            size: 1.0,
+            opacity: 1.0,
+            seconds: 0.6,
+            press: 0.4,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    Left,
+    Right,
+    /// The wheel and any others.
+    Other,
+}
+
+/// Until 0.3, only the left button had an effect. Edits from before stay like that.
+fn no_effect() -> Option<ClickLook> {
+    Some(ClickLook {
+        effect: ClickEffect::None,
+        press: 0.0,
+        ..ClickLook::default()
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -91,6 +156,9 @@ pub struct Pointer {
     pub sway: f32,
     /// How much it is pressed down by a click, from 0 to 1.
     pub press: f32,
+    /// How much it is blurred while it moves fast, from 0 to 1. Edits from before 0.3 have none.
+    #[serde(default)]
+    pub motion_blur: f32,
     pub hides_when_idle: bool,
     /// Stays the same size while the video is zoomed in.
     pub keeps_size: bool,
@@ -98,8 +166,42 @@ pub struct Pointer {
     pub click_color: Color,
     /// 1 is the usual size.
     pub click_size: f32,
+    pub click_opacity: f32,
+    pub click_seconds: f32,
+    /// The clicks of the other buttons. Nothing means like those of the left one.
+    #[serde(default = "no_effect")]
+    pub right: Option<ClickLook>,
+    #[serde(default = "no_effect")]
+    pub other: Option<ClickLook>,
     /// A soft light around the pointer.
     pub has_halo: bool,
+    /// Goes back to where it started at the end of the video, which is good for a GIF.
+    pub returns: bool,
+}
+
+impl Pointer {
+    /// Whether a click with this button can be seen at all.
+    pub fn shows(&self, button: Button) -> bool {
+        let look = self.click_of(button);
+        look.effect != ClickEffect::None || look.press > 0.0
+    }
+
+    /// What a click with this button looks like.
+    pub fn click_of(&self, button: Button) -> ClickLook {
+        let own = match button {
+            Button::Left => None,
+            Button::Right => self.right,
+            Button::Other => self.other,
+        };
+        own.unwrap_or(ClickLook {
+            effect: self.click,
+            color: self.click_color,
+            size: self.click_size,
+            opacity: self.click_opacity,
+            seconds: self.click_seconds,
+            press: self.press,
+        })
+    }
 }
 
 impl Default for Pointer {
@@ -112,12 +214,18 @@ impl Default for Pointer {
             smoothing: 0.5,
             sway: 0.25,
             press: 0.4,
+            motion_blur: 0.4,
             hides_when_idle: true,
             keeps_size: false,
             click: ClickEffect::default(),
             click_color: [0.23, 0.51, 0.96],
             click_size: 1.0,
+            click_opacity: 1.0,
+            click_seconds: 0.6,
+            right: None,
+            other: None,
             has_halo: false,
+            returns: false,
         }
     }
 }
@@ -143,6 +251,12 @@ pub struct Facecam {
     pub is_mirrored: bool,
     /// Gets smaller while the screen is zoomed in.
     pub shrinks_with_zoom: bool,
+    /// Shows only a part of the picture: 2 is half of it.
+    pub closer: f32,
+    /// The middle of that part, from the top left corner to the bottom right one.
+    pub focus: Point,
+    /// A video to show instead of what the camera recorded.
+    pub file: Option<PathBuf>,
 }
 
 impl Default for Facecam {
@@ -158,6 +272,9 @@ impl Default for Facecam {
             shadow: 0.5,
             is_mirrored: true,
             shrinks_with_zoom: true,
+            closer: 1.0,
+            focus: [0.5, 0.5],
+            file: None,
         }
     }
 }
@@ -193,6 +310,59 @@ pub enum CaptionStyle {
     Minimal,
     Cinema,
     Typewriter,
+    /// White on a box in the chosen color.
+    Bubble,
+    /// Dark on the same box.
+    Ribbon,
+    /// Large letters on a black box.
+    Headline,
+    /// Large letters, and a box behind the spoken word.
+    Shout,
+    /// Narrow and very large.
+    Poster,
+    /// Two shades of gray until a word is spoken.
+    Duo,
+    /// One very large word after the other.
+    Big,
+    /// The spoken word glows.
+    Spark,
+    /// Letters written by hand.
+    Handwritten,
+    Chalk,
+    Comic,
+    /// Dark brown on paper.
+    Retro,
+    Elegant,
+    /// Green like an old screen.
+    Terminal,
+    /// Small and out of the way.
+    Quiet,
+}
+
+/// How a text comes and goes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Entrance {
+    None,
+    #[default]
+    Fade,
+    /// From below.
+    Rise,
+    /// From above.
+    Drop,
+    /// From the left.
+    Slide,
+    /// Gets larger, and a little too large for a moment.
+    Pop,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Align {
+    Left,
+    #[default]
+    Center,
+    Right,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -208,6 +378,9 @@ pub struct Captions {
     pub width: f32,
     /// For the spoken word, in the styles that mark it.
     pub color: Color,
+    /// The family of the font. Nothing leaves it to the style.
+    pub font: Option<String>,
+    pub entrance: Entrance,
 }
 
 impl Default for Captions {
@@ -219,6 +392,8 @@ impl Default for Captions {
             place: 0.95,
             width: 0.62,
             color: [0.99, 0.83, 0.2],
+            font: None,
+            entrance: Entrance::default(),
         }
     }
 }
@@ -260,6 +435,7 @@ pub struct Sound {
 pub struct Note {
     pub start: f64,
     pub end: f64,
+    /// Can have several lines.
     pub text: String,
     /// Its middle.
     pub place: Point,
@@ -267,6 +443,19 @@ pub struct Note {
     pub size: f32,
     pub color: Color,
     pub style: CaptionStyle,
+    /// The family of the font. Nothing leaves it to the style.
+    #[serde(default)]
+    pub font: Option<String>,
+    #[serde(default)]
+    pub bold: bool,
+    #[serde(default)]
+    pub italic: bool,
+    #[serde(default)]
+    pub underlined: bool,
+    #[serde(default)]
+    pub align: Align,
+    #[serde(default)]
+    pub entrance: Entrance,
 }
 
 /// How a mask hides what is below it.
@@ -314,7 +503,14 @@ pub enum Shape {
         /// Only for that kind of mask.
         color: Color,
         roundness: f32,
+        /// Where it goes, if it follows something. `area` then only counts without it.
+        #[serde(default, skip_serializing_if = "is_still")]
+        track: Arc<Vec<Seen>>,
     },
+}
+
+fn is_still(track: &Arc<Vec<Seen>>) -> bool {
+    track.is_empty()
 }
 
 /// Something on the video besides text. Seconds on the reel.
@@ -333,6 +529,12 @@ pub enum Pace {
     Focused,
     /// Slower and gentler.
     Cinematic,
+    /// Very quick.
+    Snappy,
+    /// Starts as gently as it stops.
+    Floating,
+    /// At the same speed all the way.
+    Steady,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -356,6 +558,9 @@ pub struct Scene {
     pub facecam: Facecam,
     pub zooms: Vec<Zoom>,
     pub pace: Pace,
+    /// How much zooms are blurred, from 0 to 1. Edits from before 0.3 have none.
+    #[serde(default)]
+    pub motion_blur: f32,
     /// Moves on to the next zoom if it is close, instead of zooming out in between.
     pub connects_zooms: bool,
     /// The clips, in order. Nothing means the whole recording.
@@ -390,6 +595,7 @@ impl Default for Scene {
             facecam: Facecam::default(),
             zooms: Vec::new(),
             pace: Pace::default(),
+            motion_blur: 0.4,
             connects_zooms: true,
             parts: Vec::new(),
             extras: Vec::new(),
@@ -431,6 +637,35 @@ mod tests {
         let scene: Scene = serde_json::from_str(text).unwrap();
         assert_eq!(scene.parts, [Part::new(1.0, 2.0)]);
         assert!(scene.marks.is_empty() && scene.connects_zooms);
+    }
+
+    #[test]
+    fn edits_from_before_new_effects_look_the_same() {
+        let text = r#"{"pointer":{"size":3.0},"notes":[{"start":0.0,"end":1.0,"text":"a",
+            "place":[0.5,0.5],"size":1.0,"color":[1.0,1.0,1.0],"style":"loud"}],
+            "parts":[{"start":0.0,"end":1.0,"volume":0.5}]}"#;
+        let scene: Scene = serde_json::from_str(text).unwrap();
+        assert_eq!((scene.motion_blur, scene.pointer.motion_blur), (0.0, 0.0));
+        let look = |button| scene.pointer.click_of(button);
+        assert_eq!(look(Button::Left).effect, ClickEffect::Ripple);
+        for button in [Button::Right, Button::Other] {
+            assert_eq!(
+                (look(button).effect, look(button).press),
+                (ClickEffect::None, 0.0)
+            );
+        }
+        assert_eq!(scene.notes[0].entrance, Entrance::Fade);
+        let part = scene.parts[0];
+        assert_eq!((part.microphone, part.system), (1.0, 1.0));
+        // A new one has them.
+        let new = Scene::default();
+        assert!(new.motion_blur > 0.0);
+        assert_eq!(
+            new.pointer.click_of(Button::Right).effect,
+            ClickEffect::Ripple
+        );
+        let again = serde_json::to_string(&new).unwrap();
+        assert_eq!(serde_json::from_str::<Scene>(&again).unwrap(), new);
     }
 
     #[test]

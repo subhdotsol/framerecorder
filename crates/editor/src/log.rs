@@ -7,15 +7,23 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::reel::Reel;
-use crate::scene::Point;
+use crate::scene::{Button, Point};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Click {
+    pub time: f64,
+    pub point: Point,
+    pub button: Button,
+}
 
 /// The pointer during a recording. Times are seconds in the video, in order.
 #[derive(Debug, Default)]
 pub struct Log {
     /// The pointer stays at each place until the next one.
     pub moves: Vec<(f64, Point)>,
-    /// Presses of the left button.
-    pub clicks: Vec<(f64, Point)>,
+    pub clicks: Vec<Click>,
+    /// Where the user wanted a zoom while recording.
+    pub marks: Vec<(f64, Point)>,
     pub shapes: Vec<(f64, String)>,
     /// How many points the recorded area is wide, from a time on. Shows how large a pointer is in it.
     pub widths: Vec<(f64, f64)>,
@@ -36,6 +44,8 @@ struct Line {
     y: Option<f64>,
     down: Option<String>,
     shape: Option<String>,
+    #[serde(default)]
+    zoom: bool,
 }
 
 impl Log {
@@ -79,8 +89,20 @@ impl Log {
             if line.x.is_some() || line.area.is_some() {
                 log.moves.push((line.t, point));
             }
-            if line.down.as_deref() == Some("left") {
-                log.clicks.push((line.t, point));
+            if let Some(button) = line.down {
+                let button = match button.as_str() {
+                    "left" => Button::Left,
+                    "right" => Button::Right,
+                    _ => Button::Other,
+                };
+                log.clicks.push(Click {
+                    time: line.t,
+                    point,
+                    button,
+                });
+            }
+            if line.zoom {
+                log.marks.push((line.t, point));
             }
             if let Some(shape) = line.shape {
                 log.shapes.push((line.t, shape));
@@ -110,7 +132,12 @@ impl Log {
                 list.filter_map(move |(t, at)| Some((place(t)?, at)))
             };
             all.moves.extend(points(log.moves));
-            all.clicks.extend(points(log.clicks));
+            let clicks = log.clicks.into_iter();
+            all.clicks.extend(clicks.filter_map(|click| {
+                let time = place(click.time)?;
+                Some(Click { time, ..click })
+            }));
+            all.marks.extend(points(log.marks));
             // Every video starts with an arrow.
             all.shapes.push((start, "arrow".into()));
             let shapes = log.shapes.into_iter();

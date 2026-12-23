@@ -10,8 +10,9 @@ use crate::lang::{later, t};
 
 /// What differs from the standard, as JSON.
 const SHORTCUTS: &str = "shortcuts";
-/// The one that starts and stops a recording in every app, as JSON, if it was changed.
+/// The ones that work in every app, as JSON, if they were changed.
 const START_STOP: &str = "startStopKeys";
+const MARK_ZOOM: &str = "markZoomKeys";
 
 const COMMAND: NSEventModifierFlags = NSEventModifierFlags::Command;
 const SHIFT: NSEventModifierFlags = NSEventModifierFlags::Shift;
@@ -79,9 +80,41 @@ pub struct Keys {
     pub modifiers: NSEventModifierFlags,
 }
 
-/// The one that works in every app. macOS wants to know the place of its key on the keyboard.
+/// A shortcut that works in every app.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Global {
+    StartStop,
+    /// Only while recording.
+    MarkZoom,
+}
+
+impl Global {
+    pub const ALL: [Self; 2] = [Self::StartStop, Self::MarkZoom];
+
+    fn setting(self) -> &'static str {
+        match self {
+            Self::StartStop => START_STOP,
+            Self::MarkZoom => MARK_ZOOM,
+        }
+    }
+
+    fn standard(self) -> GlobalKeys {
+        const R: u16 = 15;
+        const Z: u16 = 6;
+        let (code, key) = match self {
+            Self::StartStop => (R, "r"),
+            Self::MarkZoom => (Z, "z"),
+        };
+        GlobalKeys {
+            code,
+            keys: Keys::new(key, OPTION | COMMAND),
+        }
+    }
+}
+
+/// Its keys. macOS wants to know the place of the key on the keyboard.
 #[derive(Clone, PartialEq, Debug)]
-pub struct StartStop {
+pub struct GlobalKeys {
     pub code: u16,
     pub keys: Keys,
 }
@@ -139,7 +172,7 @@ pub fn fixed() -> impl Iterator<Item = (&'static str, Keys)> {
 /// Whose shortcut the user changes.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Owner {
-    StartStop,
+    Global(Global),
     Editor(Action),
 }
 
@@ -147,7 +180,8 @@ impl Owner {
     /// In English.
     pub fn name(self) -> &'static str {
         match self {
-            Self::StartStop => later("Start or stop recording"),
+            Self::Global(Global::StartStop) => later("Start or stop recording"),
+            Self::Global(Global::MarkZoom) => later("Mark a zoom while recording"),
             Self::Editor(action) => action.name(),
         }
     }
@@ -244,35 +278,27 @@ pub fn keys(action: Action) -> Keys {
     changed.map_or_else(|| action.standard(), Keys::from)
 }
 
-/// The shortcut that starts and stops a recording now.
-pub fn start_stop() -> StartStop {
-    let saved = text_setting(START_STOP);
+/// The keys of a shortcut that works in every app now.
+pub fn global(which: Global) -> GlobalKeys {
+    let saved = text_setting(which.setting());
     let saved = saved.and_then(|text| serde_json::from_str::<Saved>(&text).ok());
     let saved = saved.and_then(|saved| {
-        Some(StartStop {
+        Some(GlobalKeys {
             code: saved.code?,
             keys: saved.into(),
         })
     });
-    saved.unwrap_or_else(standard_start_stop)
+    saved.unwrap_or_else(|| which.standard())
 }
 
-fn standard_start_stop() -> StartStop {
-    const R: u16 = 15;
-    StartStop {
-        code: R,
-        keys: Keys::new("r", OPTION | COMMAND),
-    }
-}
-
-pub fn set_start_stop(new: &StartStop) {
+pub fn set_global(which: Global, new: &GlobalKeys) {
     let saved = Saved {
         code: Some(new.code),
         ..Saved::from(&new.keys)
     };
     let text = serde_json::to_string(&saved).expect("only text and numbers");
-    let text = (*new != standard_start_stop()).then_some(text);
-    set_text_setting(START_STOP, text.as_deref());
+    let text = (*new != which.standard()).then_some(text);
+    set_text_setting(which.setting(), text.as_deref());
 }
 
 pub fn set(action: Action, new: &Keys) {
@@ -288,20 +314,22 @@ pub fn set(action: Action, new: &Keys) {
 /// Gives every shortcut its standard keys again.
 pub fn reset() {
     set_text_setting(SHORTCUTS, None);
-    set_text_setting(START_STOP, None);
+    for global in Global::ALL {
+        set_text_setting(global.setting(), None);
+    }
 }
 
 /// Every shortcut that can be changed, with its keys now.
 pub fn all() -> Vec<(Owner, Keys)> {
-    let mut all = vec![(Owner::StartStop, start_stop().keys)];
-    all.extend(Action::ALL.map(|action| (Owner::Editor(action), keys(action))));
-    all
+    let globals = Global::ALL.map(|which| (Owner::Global(which), global(which).keys));
+    let editor = Action::ALL.map(|action| (Owner::Editor(action), keys(action)));
+    globals.into_iter().chain(editor).collect()
 }
 
 /// Whether `owner` can have `new`, while `all` are as they are.
 pub fn check(owner: Owner, new: &Keys, all: &[(Owner, Keys)]) -> Result<(), Refusal> {
     let has_modifier = new.modifiers.intersects(COMMAND | OPTION | CONTROL);
-    if owner == Owner::StartStop && !has_modifier {
+    if matches!(owner, Owner::Global(_)) && !has_modifier {
         return Err(Refusal::NeedsModifier);
     }
     let others = all.iter().filter(|(other, _)| *other != owner);
@@ -315,9 +343,9 @@ mod tests {
     use super::*;
 
     fn standard() -> Vec<(Owner, Keys)> {
-        let mut all = vec![(Owner::StartStop, standard_start_stop().keys)];
-        all.extend(Action::ALL.map(|action| (Owner::Editor(action), action.standard())));
-        all
+        let globals = Global::ALL.map(|which| (Owner::Global(which), which.standard().keys));
+        let editor = Action::ALL.map(|action| (Owner::Editor(action), action.standard()));
+        globals.into_iter().chain(editor).collect()
     }
 
     #[test]
@@ -338,6 +366,8 @@ mod tests {
         assert_eq!(try_out("z", SHIFT | COMMAND), Err(Refusal::Used("Redo")));
         let start = Err(Refusal::Used("Start or stop recording"));
         assert_eq!(try_out("r", OPTION | COMMAND), start);
+        let mark = Err(Refusal::Used("Mark a zoom while recording"));
+        assert_eq!(try_out("z", OPTION | COMMAND), mark);
         assert_eq!(try_out("z", OPTION), Ok(()));
         // Its own keys are fine.
         assert_eq!(try_out("b", COMMAND), Ok(()));
@@ -346,8 +376,8 @@ mod tests {
     #[test]
     fn a_changed_shortcut_frees_its_old_keys() {
         let mut all = standard();
-        all[2].1 = Keys::new("s", NONE);
-        assert_eq!(all[2].0, Owner::Editor(Action::AddZoom));
+        all[3].1 = Keys::new("s", NONE);
+        assert_eq!(all[3].0, Owner::Editor(Action::AddZoom));
         let split = Owner::Editor(Action::Split);
         assert_eq!(check(split, &Keys::new("z", NONE), &all), Ok(()));
         let used = Err(Refusal::Used("Add zoom"));
@@ -357,7 +387,8 @@ mod tests {
     #[test]
     fn the_shortcut_for_every_app_needs_a_modifier() {
         let all = standard();
-        let try_out = |modifiers| check(Owner::StartStop, &Keys::new("k", modifiers), &all);
+        let owner = Owner::Global(Global::StartStop);
+        let try_out = |modifiers| check(owner, &Keys::new("k", modifiers), &all);
         assert_eq!(try_out(NONE), Err(Refusal::NeedsModifier));
         assert_eq!(try_out(SHIFT), Err(Refusal::NeedsModifier));
         assert_eq!(try_out(CONTROL), Ok(()));

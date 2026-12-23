@@ -503,6 +503,12 @@ impl Panel {
     pub fn set_time(&self, seconds: u64) {
         self.time
             .setStringValue(&NSString::from_str(&clock(seconds)));
+        self.time.setTextColor(Some(&NSColor::labelColor()));
+    }
+
+    /// Shows that something was taken note of, until the next second.
+    pub fn flash(&self) {
+        self.time.setTextColor(Some(&NSColor::controlAccentColor()));
     }
 
     pub fn update(&self, view: &View) {

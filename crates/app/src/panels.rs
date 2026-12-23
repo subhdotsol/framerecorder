@@ -1,6 +1,6 @@
 //! The panels of the editor: what can be set, and the controls for it.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
 use block2::RcBlock;
@@ -15,6 +15,7 @@ use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use crate::home::label;
 use crate::lang::{later, t};
 use crate::library;
+use crate::settings::MOTIONS;
 use crate::studio::{Selection, Studio};
 use crate::theme::{grey, white};
 use crate::tracks::speed_name;
@@ -34,7 +35,7 @@ const MARKS: [Color; 6] = [
     [1.0, 1.0, 1.0],
 ];
 
-const LOOKS: [(CaptionStyle, &str); 10] = [
+const LOOKS: [(CaptionStyle, &str); 25] = [
     (CaptionStyle::Classic, later("Classic")),
     (CaptionStyle::Karaoke, later("Karaoke")),
     (CaptionStyle::Marker, later("Marker")),
@@ -45,6 +46,34 @@ const LOOKS: [(CaptionStyle, &str); 10] = [
     (CaptionStyle::Paper, later("Paper")),
     (CaptionStyle::Minimal, later("Minimal")),
     (CaptionStyle::Cinema, later("Cinema")),
+    (CaptionStyle::Headline, later("Headline")),
+    (CaptionStyle::Shout, later("Shout")),
+    (CaptionStyle::Poster, later("Poster")),
+    (CaptionStyle::Big, later("Big")),
+    (CaptionStyle::Bubble, later("Bubble")),
+    (CaptionStyle::Ribbon, later("Ribbon")),
+    (CaptionStyle::Duo, later("Duo")),
+    (CaptionStyle::Spark, later("Spark")),
+    (CaptionStyle::Comic, later("Comic")),
+    (CaptionStyle::Handwritten, later("Handwritten")),
+    (CaptionStyle::Chalk, later("Chalk")),
+    (CaptionStyle::Retro, later("Retro")),
+    (CaptionStyle::Elegant, later("Elegant")),
+    (CaptionStyle::Terminal, later("Terminal")),
+    (CaptionStyle::Quiet, later("Quiet")),
+];
+const ENTRANCES: [(Entrance, &str); 6] = [
+    (Entrance::None, later("None")),
+    (Entrance::Fade, later("Fade")),
+    (Entrance::Rise, later("Rise")),
+    (Entrance::Drop, later("Drop")),
+    (Entrance::Slide, later("Slide")),
+    (Entrance::Pop, later("Pop")),
+];
+const BUTTONS: [(Button, &str); 3] = [
+    (Button::Left, later("Left button")),
+    (Button::Right, later("Right button")),
+    (Button::Other, later("Wheel")),
 ];
 const SPEEDS: [f64; 8] = [0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 8.0, 16.0];
 
@@ -55,12 +84,19 @@ pub enum Value {
     Blur,
     Shadow,
     Radius,
+    ZoomBlur,
     ShowPointer,
     PointerSize,
     Smoothing,
     Sway,
-    Press,
-    ClickSize,
+    PointerBlur,
+    /// The clicks of a button look like those of the left one.
+    LikeLeft(Button),
+    Press(Button),
+    ClickSize(Button),
+    ClickOpacity(Button),
+    ClickSeconds(Button),
+    Returns,
     AlwaysArrow,
     HideIdle,
     KeepSize,
@@ -73,15 +109,25 @@ pub enum Value {
     FacecamShadow,
     Mirror,
     Shrink,
+    Closer,
+    /// Which part of the camera picture is shown.
+    Across,
+    Down,
     ShowCaptions,
     CaptionSize,
     CaptionPlace,
     CaptionWidth,
     Level,
     FollowPointer,
+    /// Where a zoom looks at if it does not follow.
+    ZoomAcross,
+    ZoomDown,
     /// Of a clip, in doublings.
     Speed,
     ClipVolume,
+    /// Of the two sounds of a clip.
+    Microphone,
+    System,
     SoundVolume,
     NoteSize,
     ArrowWidth,
@@ -113,8 +159,17 @@ impl Value {
             Self::PointerSize => Number(&mut pointer.size),
             Self::Smoothing => Number(&mut pointer.smoothing),
             Self::Sway => Number(&mut pointer.sway),
-            Self::Press => Number(&mut pointer.press),
-            Self::ClickSize => Number(&mut pointer.click_size),
+            Self::ZoomBlur => Number(&mut scene.motion_blur),
+            Self::PointerBlur => Number(&mut pointer.motion_blur),
+            Self::Press(Button::Left) => Number(&mut pointer.press),
+            Self::ClickSize(Button::Left) => Number(&mut pointer.click_size),
+            Self::ClickOpacity(Button::Left) => Number(&mut pointer.click_opacity),
+            Self::ClickSeconds(Button::Left) => Number(&mut pointer.click_seconds),
+            Self::Press(button) => Number(&mut own_click(pointer, button)?.press),
+            Self::ClickSize(button) => Number(&mut own_click(pointer, button)?.size),
+            Self::ClickOpacity(button) => Number(&mut own_click(pointer, button)?.opacity),
+            Self::ClickSeconds(button) => Number(&mut own_click(pointer, button)?.seconds),
+            Self::Returns => Switch(&mut pointer.returns),
             Self::AlwaysArrow => Switch(&mut pointer.is_always_arrow),
             Self::HideIdle => Switch(&mut pointer.hides_when_idle),
             Self::KeepSize => Switch(&mut pointer.keeps_size),
@@ -127,6 +182,9 @@ impl Value {
             Self::FacecamShadow => Number(&mut facecam.shadow),
             Self::Mirror => Switch(&mut facecam.is_mirrored),
             Self::Shrink => Switch(&mut facecam.shrinks_with_zoom),
+            Self::Closer => Number(&mut facecam.closer),
+            Self::Across => Number(&mut facecam.focus[0]),
+            Self::Down => Number(&mut facecam.focus[1]),
             Self::ShowCaptions => Switch(&mut captions.are_shown),
             Self::CaptionSize => Number(&mut captions.size),
             Self::CaptionPlace => Number(&mut captions.place),
@@ -135,8 +193,23 @@ impl Value {
                 Selection::Zoom(i) => Number(&mut scene.zooms.get_mut(i)?.level),
                 _ => return None,
             },
-            Self::ClipVolume => match selection {
-                Selection::Part(i) => Precise(&mut scene.parts.get_mut(i)?.volume),
+            Self::ZoomAcross | Self::ZoomDown => match selection {
+                Selection::Zoom(i) => match &mut scene.zooms.get_mut(i)?.focus {
+                    Focus::Point([x, _]) if self == Self::ZoomAcross => Number(x),
+                    Focus::Point([_, y]) => Number(y),
+                    Focus::Pointer => return None,
+                },
+                _ => return None,
+            },
+            Self::ClipVolume | Self::Microphone | Self::System => match selection {
+                Selection::Part(i) => {
+                    let part = scene.parts.get_mut(i)?;
+                    Precise(match self {
+                        Self::Microphone => &mut part.microphone,
+                        Self::System => &mut part.system,
+                        _ => &mut part.volume,
+                    })
+                }
                 _ => return None,
             },
             Self::SoundVolume => match selection {
@@ -172,7 +245,7 @@ impl Value {
                 _ => return None,
             },
             // Changed by `write`, because they are not plain numbers.
-            Self::FollowPointer | Self::Speed => return None,
+            Self::FollowPointer | Self::Speed | Self::LikeLeft(_) => return None,
         })
     }
 
@@ -186,7 +259,13 @@ impl Value {
                 return scene.parts.get(i).map_or(0.0, |part| part.speed.log2());
             }
             // Without any clips, there is one that plays as it was recorded.
-            (Self::ClipVolume, _) if scene.parts.is_empty() => return 1.0,
+            (Self::ClipVolume | Self::Microphone | Self::System, _) if scene.parts.is_empty() => {
+                return 1.0;
+            }
+            (Self::LikeLeft(button), _) => {
+                let own = own_click(&mut scene.pointer.clone(), button).is_some();
+                return (!own).into();
+            }
             _ => {}
         }
         match self.place(&mut scene.clone(), selection) {
@@ -217,6 +296,16 @@ impl Value {
                 }
                 return;
             }
+            (Self::LikeLeft(button), _) => {
+                // Its own look starts as that of the left button.
+                let own = (value == 0.0).then(|| scene.pointer.click_of(Button::Left));
+                match button {
+                    Button::Left => {}
+                    Button::Right => scene.pointer.right = own,
+                    Button::Other => scene.pointer.other = own,
+                }
+                return;
+            }
             _ => {}
         }
         match self.place(scene, selection) {
@@ -232,22 +321,39 @@ impl Value {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Choice {
     Background(Background),
+    Pace(Pace),
     Style(PointerStyle),
-    Click(ClickEffect),
-    ClickColor(Color),
+    Click(Button, ClickEffect),
+    ClickColor(Button, Color),
     /// Roundness and ratio of the camera.
     Shape(f32, f32),
     Place(Point),
     Caption(CaptionStyle),
     CaptionColor(Color),
+    CaptionEntrance(Entrance),
     /// Of a text.
     NoteStyle(CaptionStyle),
     NoteColor(Color),
+    NoteEntrance(Entrance),
+    NoteAlign(Align),
+    /// These three can be on together.
+    Bold,
+    Italic,
+    Underlined,
     /// Of an arrow or a mask.
     MarkColor(Color),
     Cover(Cover),
     /// Of a clip.
     Speed(f64),
+}
+
+/// The look of the clicks of a button that has its own one.
+fn own_click(pointer: &mut Pointer, button: Button) -> Option<&mut ClickLook> {
+    match button {
+        Button::Left => None,
+        Button::Right => pointer.right.as_mut(),
+        Button::Other => pointer.other.as_mut(),
+    }
 }
 
 fn shape_of(marks: &mut [Mark], selection: Selection) -> Option<&mut Shape> {
@@ -257,11 +363,11 @@ fn shape_of(marks: &mut [Mark], selection: Selection) -> Option<&mut Shape> {
     }
 }
 
-/// How the selected mask hides something.
-fn cover_of(scene: &Scene, selection: Selection) -> Option<Cover> {
+/// How the selected mask hides something, and whether it follows it.
+fn cover_of(scene: &Scene, selection: Selection) -> Option<(Cover, bool)> {
     match selection {
-        Selection::Mark(i) => match scene.marks.get(i)?.shape {
-            Shape::Mask { cover, .. } => Some(cover),
+        Selection::Mark(i) => match &scene.marks.get(i)?.shape {
+            Shape::Mask { cover, track, .. } => Some((*cover, !track.is_empty())),
             _ => None,
         },
         _ => None,
@@ -279,9 +385,10 @@ impl Choice {
     pub fn is_chosen(&self, scene: &Scene, selection: Selection) -> bool {
         match self {
             Self::Background(background) => scene.background == *background,
+            Self::Pace(pace) => scene.pace == *pace,
             Self::Style(style) => scene.pointer.style == *style,
-            Self::Click(click) => scene.pointer.click == *click,
-            Self::ClickColor(color) => scene.pointer.click_color == *color,
+            Self::Click(button, click) => scene.pointer.click_of(*button).effect == *click,
+            Self::ClickColor(button, color) => scene.pointer.click_of(*button).color == *color,
             Self::Shape(roundness, ratio) => {
                 let facecam = &scene.facecam;
                 facecam.ratio == *ratio && facecam.roundness == *roundness
@@ -289,11 +396,15 @@ impl Choice {
             Self::Place(place) => scene.facecam.place == *place,
             Self::Caption(style) => scene.caption_look.style == *style,
             Self::CaptionColor(color) => scene.caption_look.color == *color,
-            Self::NoteStyle(style) => {
-                note_of(scene, selection).is_some_and(|note| note.style == *style)
-            }
-            Self::NoteColor(color) => {
-                note_of(scene, selection).is_some_and(|note| note.color == *color)
+            Self::CaptionEntrance(entrance) => scene.caption_look.entrance == *entrance,
+            Self::NoteStyle(_)
+            | Self::NoteColor(_)
+            | Self::NoteEntrance(_)
+            | Self::NoteAlign(_)
+            | Self::Bold
+            | Self::Italic
+            | Self::Underlined => {
+                note_of(scene, selection).is_some_and(|note| self.is_chosen_in(note))
             }
             Self::MarkColor(color) => match selection {
                 Selection::Mark(i) => match scene.marks.get(i).map(|mark| &mark.shape) {
@@ -304,7 +415,7 @@ impl Choice {
                 },
                 _ => false,
             },
-            Self::Cover(cover) => cover_of(scene, selection) == Some(*cover),
+            Self::Cover(cover) => cover_of(scene, selection).is_some_and(|(own, _)| own == *cover),
             Self::Speed(speed) => match selection {
                 Selection::Part(i) => scene.parts.get(i).map_or(1.0, |part| part.speed) == *speed,
                 _ => false,
@@ -312,13 +423,33 @@ impl Choice {
         }
     }
 
+    fn is_chosen_in(&self, note: &Note) -> bool {
+        match self {
+            Self::NoteStyle(style) => note.style == *style,
+            Self::NoteColor(color) => note.color == *color,
+            Self::NoteEntrance(entrance) => note.entrance == *entrance,
+            Self::NoteAlign(align) => note.align == *align,
+            Self::Bold => note.bold,
+            Self::Italic => note.italic,
+            Self::Underlined => note.underlined,
+            _ => false,
+        }
+    }
+
     /// The clips of `scene` have to be listed, even if there is only one.
     pub fn apply(self, scene: &mut Scene, selection: Selection) {
         match self {
             Self::Background(background) => scene.background = background,
+            Self::Pace(pace) => scene.pace = pace,
             Self::Style(style) => scene.pointer.style = style,
-            Self::Click(click) => scene.pointer.click = click,
-            Self::ClickColor(color) => scene.pointer.click_color = color,
+            Self::Click(button, click) => match own_click(&mut scene.pointer, button) {
+                Some(own) => own.effect = click,
+                None => scene.pointer.click = click,
+            },
+            Self::ClickColor(button, color) => match own_click(&mut scene.pointer, button) {
+                Some(own) => own.color = color,
+                None => scene.pointer.click_color = color,
+            },
             Self::Shape(roundness, ratio) => {
                 scene.facecam.roundness = roundness;
                 scene.facecam.ratio = ratio;
@@ -326,14 +457,25 @@ impl Choice {
             Self::Place(place) => scene.facecam.place = place,
             Self::Caption(style) => scene.caption_look.style = style,
             Self::CaptionColor(color) => scene.caption_look.color = color,
-            Self::NoteStyle(style) => {
+            Self::CaptionEntrance(entrance) => scene.caption_look.entrance = entrance,
+            Self::NoteStyle(_)
+            | Self::NoteColor(_)
+            | Self::NoteEntrance(_)
+            | Self::NoteAlign(_)
+            | Self::Bold
+            | Self::Italic
+            | Self::Underlined => {
                 if let Selection::Note(i) = selection {
-                    scene.notes[i].style = style;
-                }
-            }
-            Self::NoteColor(color) => {
-                if let Selection::Note(i) = selection {
-                    scene.notes[i].color = color;
+                    let note = &mut scene.notes[i];
+                    match self {
+                        Self::NoteStyle(style) => note.style = style,
+                        Self::NoteColor(color) => note.color = color,
+                        Self::NoteEntrance(entrance) => note.entrance = entrance,
+                        Self::NoteAlign(align) => note.align = align,
+                        Self::Bold => note.bold = !note.bold,
+                        Self::Italic => note.italic = !note.italic,
+                        _ => note.underlined = !note.underlined,
+                    }
                 }
             }
             Self::MarkColor(color) => {
@@ -358,11 +500,14 @@ impl Choice {
     }
 }
 
-/// The color wells, by their tag.
-pub const CLICK_WELL: isize = 0;
-pub const CAPTION_WELL: isize = 1;
-pub const NOTE_WELL: isize = 2;
-pub const MARK_WELL: isize = 3;
+/// The color wells, by their tag. The first three are for the clicks of each button.
+pub const CLICK_WELLS: [Button; 3] = [Button::Left, Button::Right, Button::Other];
+pub const CAPTION_WELL: isize = 3;
+pub const NOTE_WELL: isize = 4;
+pub const MARK_WELL: isize = 5;
+/// Whose font a button is for, by its tag.
+pub const CAPTION_FONT: isize = 0;
+pub const NOTE_FONT: isize = 1;
 
 pub const TABS: [(&str, &str); 4] = [
     ("photo", later("Scene")),
@@ -371,7 +516,7 @@ pub const TABS: [(&str, &str); 4] = [
     ("captions.bubble", later("Captions")),
 ];
 const POINTER_PAGE: usize = 1;
-const CAPTION_PAGE: usize = 3;
+pub const CAPTION_PAGE: usize = 3;
 /// Shown instead of a tab while something in the timeline is selected.
 pub const ZOOM_PAGE: usize = TABS.len();
 pub const CLIP_PAGE: usize = ZOOM_PAGE + 1;
@@ -398,7 +543,39 @@ pub struct Panels {
     /// What only one kind of mask needs.
     mask_strength: Retained<NSView>,
     mask_color: Retained<NSView>,
+    /// Lets a mask that follows something stay again.
+    stay: Retained<NSButton>,
+    /// The button of the mouse whose clicks are shown.
+    button: Cell<usize>,
+    buttons: Vec<Retained<NSButton>>,
+    clicks: Vec<Clicks>,
+    fonts: [Retained<NSButton>; 2],
+    pub language: Retained<NSButton>,
+    /// What only a zoom that stays in one place needs.
+    zoom_place: Vec<Retained<NSView>>,
+    /// The volumes of the two sounds of a clip.
+    two_sounds: Vec<Retained<NSView>>,
+    camera_only: Vec<Retained<NSView>>,
+    no_camera: Vec<Retained<NSView>>,
+    /// Brings back what the camera recorded.
+    original: Retained<NSButton>,
     mtm: MainThreadMarker,
+}
+
+/// The controls for the clicks of one button.
+struct Clicks {
+    button: Button,
+    /// Whether it is like the left one. That itself has no such switch.
+    like: Option<Retained<NSView>>,
+    look: Retained<NSView>,
+}
+
+/// What the video has, besides its look.
+#[derive(Clone, Copy)]
+pub struct Contents {
+    pub has_facecam: bool,
+    /// The selected clip has two sounds that were recorded separately.
+    pub has_two_sounds: bool,
 }
 
 struct Builder<'a> {
@@ -467,6 +644,35 @@ impl Builder<'_> {
         stack(&views, true, 6.0, self.mtm)
     }
 
+    /// What the clicks of a button look like.
+    fn clicks(&mut self, button: Button, well: isize, size: NSSize) -> Retained<NSView> {
+        let effects = [
+            (ClickEffect::None, later("None")),
+            (ClickEffect::Ripple, later("Ripple")),
+            (ClickEffect::Pulse, later("Pulse")),
+            (ClickEffect::Burst, later("Burst")),
+            (ClickEffect::Echo, later("Echo")),
+            (ClickEffect::Glow, later("Glow")),
+        ];
+        let effects =
+            effects.map(|(effect, name)| self.text(Choice::Click(button, effect), t(name), size));
+        let color: fn(Color) -> Choice = match button {
+            Button::Left => |color| Choice::ClickColor(Button::Left, color),
+            Button::Right => |color| Choice::ClickColor(Button::Right, color),
+            Button::Other => |color| Choice::ClickColor(Button::Other, color),
+        };
+        let rows = [
+            view(grid(&effects, 3, 6.0, self.mtm)),
+            view(self.marks(color, well)),
+            self.slider(Value::ClickSize(button), t("Click size"), (0.4, 2.5)),
+            self.slider(Value::ClickOpacity(button), t("Opacity"), (0.05, 1.0)),
+            self.slider(Value::ClickSeconds(button), t("Duration"), (0.2, 1.5)),
+            self.slider(Value::Press(button), t("Press down on clicks"), (0.0, 1.0)),
+        ];
+        let rows: Vec<&NSView> = rows.iter().map(|row| &**row).collect();
+        view(stack(&rows, false, 18.0, self.mtm))
+    }
+
     fn well(&self, tag: isize) -> Retained<NSColorWell> {
         let well = NSColorWell::initWithFrame(NSColorWell::alloc(self.mtm), NSRect::ZERO);
         well.setTag(tag);
@@ -495,9 +701,13 @@ impl Builder<'_> {
     }
 }
 
+fn plain(button: &NSButton) -> Retained<NSView> {
+    Retained::into_super(Retained::into_super(button.retain()))
+}
+
 impl Panels {
     /// `target` gets the actions of all controls.
-    pub fn new(target: &AnyObject, has_facecam: bool, mtm: MainThreadMarker) -> Self {
+    pub fn new(target: &AnyObject, mtm: MainThreadMarker) -> Self {
         let mut b = Builder {
             target,
             mtm,
@@ -506,6 +716,10 @@ impl Panels {
         };
         let half = NSSize::new((INNER - 6.0) / 2.0, 30.0);
         let quarter = NSSize::new((INNER - 18.0) / 4.0, 28.0);
+        let third = NSSize::new((INNER - 12.0) / 3.0, 28.0);
+        let action = |name: &str, action: Sel| {
+            text_button(name, NSSize::new(INNER, 30.0), target, action, mtm)
+        };
 
         // Scene. The pictures come later, because making them takes a moment.
         let pictures = stack(&[], false, 6.0, mtm);
@@ -515,6 +729,13 @@ impl Panels {
             b.slider(Value::Blur, t("Background blur"), (0.0, 1.0)),
             b.slider(Value::Shadow, t("Shadow"), (0.0, 1.0)),
             b.slider(Value::Radius, t("Corner radius"), (0.0, 0.12)),
+            {
+                let paces = MOTIONS
+                    .each_ref()
+                    .map(|motion| b.text(Choice::Pace(motion.pace), t(motion.name), third));
+                view(named(t("How zooms move"), &grid(&paces, 3, 6.0, mtm), mtm))
+            },
+            b.slider(Value::ZoomBlur, t("Motion blur of zooms"), (0.0, 1.0)),
         ];
         let scene = b.page(t("Scene"), &scene);
 
@@ -523,33 +744,57 @@ impl Panels {
             (PointerStyle::System, later("macOS")),
             (PointerStyle::Bold, later("Bold")),
             (PointerStyle::Inverted, later("Inverted")),
+            (PointerStyle::Rounded, later("Rounded")),
+            (PointerStyle::Colored, later("Colored")),
+            (PointerStyle::Light, later("White")),
+            (PointerStyle::Classic, later("Classic")),
+            (PointerStyle::Pixel, later("Pixel")),
             (PointerStyle::Touch, later("Touch")),
             (PointerStyle::Dot, later("Dot")),
+            (PointerStyle::Ring, later("Ring")),
+            (PointerStyle::Target, later("Crosshair")),
         ];
-        let size = NSSize::new(43.0, 43.0);
+        let size = NSSize::new(quarter.width, 43.0);
         let styles = styles.map(|(style, name)| b.picture(Choice::Style(style), t(name), size));
-        let clicks = [
-            (ClickEffect::None, later("None")),
-            (ClickEffect::Ripple, later("Ripple")),
-            (ClickEffect::Pulse, later("Pulse")),
-            (ClickEffect::Burst, later("Burst")),
-        ];
-        let clicks = clicks.map(|(click, name)| b.text(Choice::Click(click), t(name), quarter));
-        let pointer = [
+        let buttons: Vec<_> = BUTTONS
+            .iter()
+            .enumerate()
+            .map(|(i, (_, name))| {
+                let button = text_button(t(name), third, target, sel!(chooseButton:), mtm);
+                button.setTag(i as isize);
+                button
+            })
+            .collect();
+        let clicks: Vec<_> = CLICK_WELLS
+            .into_iter()
+            .enumerate()
+            .map(|(well, button)| {
+                let like = (button != Button::Left)
+                    .then(|| b.switch(Value::LikeLeft(button), t("Like the left button")));
+                let look = b.clicks(button, well as isize, third);
+                Clicks { button, like, look }
+            })
+            .collect();
+        let mut pointer = vec![
             b.switch(Value::ShowPointer, t("Show the pointer")),
-            view(named(t("Style"), &grid(&styles, 5, 6.0, mtm), mtm)),
+            view(named(t("Style"), &grid(&styles, 4, 6.0, mtm), mtm)),
             b.slider(Value::PointerSize, t("Size"), (0.5, 6.0)),
             b.slider(Value::Smoothing, t("Smoothing"), (0.0, 1.0)),
             b.slider(Value::Sway, t("Sway"), (0.0, 1.0)),
-            view(named(t("Clicks"), &grid(&clicks, 4, 6.0, mtm), mtm)),
-            view(b.marks(Choice::ClickColor, CLICK_WELL)),
-            b.slider(Value::ClickSize, t("Click size"), (0.4, 2.5)),
-            b.slider(Value::Press, t("Press down on clicks"), (0.0, 1.0)),
+            b.slider(Value::PointerBlur, t("Motion blur"), (0.0, 1.0)),
+            view(named(t("Clicks"), &grid(&buttons, 3, 6.0, mtm), mtm)),
+        ];
+        for own in &clicks {
+            pointer.extend(own.like.clone());
+            pointer.push(own.look.clone());
+        }
+        pointer.extend([
             b.switch(Value::HideIdle, t("Hide when it stands still")),
             b.switch(Value::KeepSize, t("Same size while zoomed in")),
             b.switch(Value::AlwaysArrow, t("Always an arrow")),
             b.switch(Value::Halo, t("Light around the pointer")),
-        ];
+            b.switch(Value::Returns, t("Back to the start at the end")),
+        ]);
         let pointer = b.page(t("Pointer"), &pointer);
 
         // Camera.
@@ -561,7 +806,7 @@ impl Panels {
         ];
         let shapes = shapes
             .map(|(name, round, ratio)| b.text(Choice::Shape(round, ratio), t(name), quarter));
-        let third = NSSize::new((INNER - 12.0) / 3.0, 32.0);
+        let place_size = NSSize::new(third.width, 32.0);
         let mut places = Vec::new();
         const PLACES: [[&str; 3]; 3] = [
             [later("Top left"), later("Top center"), later("Top right")],
@@ -575,20 +820,24 @@ impl Panels {
         for (y, row) in PLACES.iter().enumerate() {
             for (x, name) in row.iter().enumerate() {
                 let place = [x as f32 / 2.0, y as f32 / 2.0];
-                let button = b.picture(Choice::Place(place), t(name), third);
+                let button = b.picture(Choice::Place(place), t(name), place_size);
                 button.setImage(Some(&small_symbol("circle.fill")));
                 button.setImageScaling(NSImageScaling::ScaleNone);
                 button.setContentTintColor(Some(&grey(0.5)));
                 places.push(button);
             }
         }
-        let camera = [
+        let original = action(t("Back to the Recorded Camera"), sel!(removeCameraVideo:));
+        let camera_only = vec![
             b.switch(Value::ShowFacecam, t("Show the camera")),
             view(named(t("Shape"), &grid(&shapes, 4, 6.0, mtm), mtm)),
             view(named(t("Place"), &grid(&places, 3, 6.0, mtm), mtm)),
             b.slider(Value::FacecamSize, t("Size"), (0.1, 0.8)),
             b.slider(Value::Roundness, t("Roundness"), (0.0, 1.0)),
             b.slider(Value::Softness, t("Soft edge"), (0.0, 1.0)),
+            b.slider(Value::Closer, t("Closer"), (1.0, 4.0)),
+            b.slider(Value::Across, t("Left or right"), (0.0, 1.0)),
+            b.slider(Value::Down, t("Up or down"), (0.0, 1.0)),
             b.slider(
                 Value::FacecamMargin,
                 t("Distance from the edge"),
@@ -597,19 +846,25 @@ impl Panels {
             b.slider(Value::FacecamShadow, t("Shadow"), (0.0, 1.0)),
             b.switch(Value::Mirror, t("Mirror")),
             b.switch(Value::Shrink, t("Smaller while zoomed in")),
+            plain(&action(t("Use Another Video…"), sel!(chooseCameraVideo:))),
         ];
-        let camera = if has_facecam {
-            b.page(t("Camera"), &camera)
-        } else {
+        let no_camera = {
             let text = t(
-                "This recording has no camera. Turn on the camera in the control bar before you record.",
+                "This recording has no camera. Turn on the camera in the control bar before you record, or use another video here.",
             );
             let text = NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm);
             text.setTextColor(Some(&grey(0.6)));
             text.setPreferredMaxLayoutWidth(INNER);
-            let text = Retained::into_super(Retained::into_super(text));
-            b.page(t("Camera"), &[text])
+            let choose = action(t("Choose a Video…"), sel!(chooseCameraVideo:));
+            vec![
+                Retained::into_super(Retained::into_super(text)),
+                plain(&choose),
+            ]
         };
+        let mut camera = no_camera.clone();
+        camera.extend(camera_only.iter().cloned());
+        camera.push(plain(&original));
+        let camera = b.page(t("Camera"), &camera);
 
         // Captions.
         let size = NSSize::new(half.width, 40.0);
@@ -650,7 +905,20 @@ impl Panels {
             b.switch(Value::ShowCaptions, t("Show captions")),
             view(named(t("Caption on screen"), &caption, mtm)),
             view(stack(&[&remove, &save], true, 6.0, mtm)),
+            hint_text(
+                t("Drag a caption in the timeline to change when it is shown."),
+                mtm,
+            ),
         ];
+        let language = action("", sel!(showLanguages:));
+        let font_button = |tag| {
+            let button = action("", sel!(showFonts:));
+            button.setTag(tag);
+            button
+        };
+        let fonts = [font_button(CAPTION_FONT), font_button(NOTE_FONT)];
+        let entrances = ENTRANCES
+            .map(|(entrance, name)| b.text(Choice::CaptionEntrance(entrance), t(name), third));
         let look = [
             view(named(t("Style"), &grid(&looks, 2, 6.0, mtm), mtm)),
             view(named(
@@ -658,48 +926,52 @@ impl Panels {
                 &b.marks(Choice::CaptionColor, CAPTION_WELL),
                 mtm,
             )),
+            view(named(t("Font"), &fonts[0], mtm)),
+            view(named(t("Appearing"), &grid(&entrances, 3, 6.0, mtm), mtm)),
             b.slider(Value::CaptionSize, t("Size"), (0.5, 2.5)),
             b.slider(Value::CaptionPlace, t("Height"), (0.0, 1.0)),
             b.slider(Value::CaptionWidth, t("Longest line"), (0.3, 0.95)),
         ];
         let mut rows: Vec<Retained<NSView>> = vec![
-            Retained::into_super(Retained::into_super(make.clone())),
+            view(named(t("Spoken language"), &language, mtm)),
+            plain(&make),
             hint,
         ];
         rows.extend(captions_only.iter().chain(&look).cloned());
         let captions = b.page(t("Captions"), &rows);
 
-        let remove = text_button(
-            t("Remove Zoom"),
-            NSSize::new(INNER, 30.0),
-            target,
-            sel!(removeSelected:),
-            mtm,
-        );
+        let zoom_place = vec![
+            b.slider(Value::ZoomAcross, t("Left or right"), (0.0, 1.0)),
+            b.slider(Value::ZoomDown, t("Up or down"), (0.0, 1.0)),
+        ];
         let zoom = [
             b.slider(Value::Level, t("How close"), (1.1, 5.0)),
             b.switch(Value::FollowPointer, t("Follow the pointer")),
-            Retained::into_super(Retained::into_super(remove)),
+            zoom_place[0].clone(),
+            zoom_place[1].clone(),
+            plain(&action(t("Remove Zoom"), sel!(removeSelected:))),
         ];
         let zoom = b.page(t("Zoom"), &zoom);
 
         // A clip.
         let speeds = SPEEDS.map(|speed| b.text(Choice::Speed(speed), &speed_name(speed), quarter));
-        let action = |name: &str, action: Sel| -> Retained<NSView> {
-            let size = NSSize::new(INNER, 30.0);
-            let button = text_button(name, size, target, action, mtm);
-            Retained::into_super(Retained::into_super(button))
-        };
+        let action = |name: &str, selector: Sel| plain(&action(name, selector));
         let speed = slider(t("Speed"), (-2.0, 4.0), INNER, mtm);
         // Every change prepares the video again, so only the last one of a drag counts.
         speed.setContinuous(false);
         let speed_row = view(named(t("Speed"), &grid(&speeds, 4, 6.0, mtm), mtm));
         b.add(Value::Speed, Retained::into_super(speed.clone()));
         let hint = t("Hold Option while you drag the end of a clip to stretch it.");
+        let two_sounds = vec![
+            b.slider(Value::Microphone, t("Microphone"), (0.0, 2.0)),
+            b.slider(Value::System, t("Sound of the Mac"), (0.0, 2.0)),
+        ];
         let clip = [
             speed_row,
             Retained::into_super(Retained::into_super(speed)),
             b.slider(Value::ClipVolume, t("Volume"), (0.0, 2.0)),
+            two_sounds[0].clone(),
+            two_sounds[1].clone(),
             action(t("Duplicate"), sel!(duplicateSelected:)),
             action(t("Remove Clip"), sel!(removeSelected:)),
             hint_text(hint, mtm),
@@ -719,16 +991,60 @@ impl Panels {
         note.widthAnchor()
             .constraintEqualToConstant(INNER)
             .setActive(true);
+        note.heightAnchor()
+            .constraintEqualToConstant(56.0)
+            .setActive(true);
+        if let Some(cell) = note.cell() {
+            cell.setUsesSingleLineMode(false);
+            cell.setWraps(true);
+        }
         // SAFETY: the target implements the action, and nothing uses it once it is gone.
         unsafe {
             note.setTarget(Some(target));
             note.setAction(Some(sel!(changeNote:)));
         }
+        let size = NSSize::new(half.width, 40.0);
         let looks = LOOKS.map(|(style, name)| b.picture(Choice::NoteStyle(style), t(name), size));
+        let small = NSSize::new((INNER - 30.0) / 6.0, 28.0);
+        let details = [
+            (Choice::Bold, "bold", later("Bold text")),
+            (Choice::Italic, "italic", later("Italic text")),
+            (Choice::Underlined, "underline", later("Underlined text")),
+            (
+                Choice::NoteAlign(Align::Left),
+                "text.alignleft",
+                later("Lines on the left"),
+            ),
+            (
+                Choice::NoteAlign(Align::Center),
+                "text.aligncenter",
+                later("Lines in the middle"),
+            ),
+            (
+                Choice::NoteAlign(Align::Right),
+                "text.alignright",
+                later("Lines on the right"),
+            ),
+        ];
+        let details = details.map(|(choice, icon, name)| {
+            let button = b.picture(choice, t(name), small);
+            button.setImage(Some(&small_symbol(icon)));
+            button.setImageScaling(NSImageScaling::ScaleNone);
+            button.setContentTintColor(Some(&grey(0.85)));
+            button
+        });
+        let entrances = ENTRANCES
+            .map(|(entrance, name)| b.text(Choice::NoteEntrance(entrance), t(name), third));
         let text = [
             Retained::into_super(Retained::into_super(note.clone())),
-            hint_text(t("Drag the text on the video to move it."), mtm),
+            hint_text(
+                t("Press Option-Return for a new line. Drag the text on the video to move it."),
+                mtm,
+            ),
+            view(named(t("Font"), &fonts[1], mtm)),
+            view(grid(&details, 6, 6.0, mtm)),
             b.slider(Value::NoteSize, t("Size"), (0.5, 6.0)),
+            view(named(t("Appearing"), &grid(&entrances, 3, 6.0, mtm), mtm)),
             view(named(t("Style"), &grid(&looks, 2, 6.0, mtm), mtm)),
             view(named(
                 t("Color"),
@@ -775,22 +1091,38 @@ impl Panels {
             (Cover::Pixels, later("Pixels")),
             (Cover::Color, later("Color")),
         ];
-        let size = NSSize::new(third.width, 28.0);
-        let covers = covers.map(|(cover, name)| b.text(Choice::Cover(cover), t(name), size));
+        let covers = covers.map(|(cover, name)| b.text(Choice::Cover(cover), t(name), third));
         let mask_strength = b.slider(Value::MaskStrength, t("Strength"), (0.0, 1.0));
         let mask_color = view(named(
             t("Color"),
             &b.marks(Choice::MarkColor, MARK_WELL),
             mtm,
         ));
+        let wide = NSSize::new(INNER, 30.0);
+        let follow = text_button(
+            t("Follow What Is Below"),
+            wide,
+            target,
+            sel!(followSelected:),
+            mtm,
+        );
+        let stay = text_button(
+            t("Stay in One Place"),
+            wide,
+            target,
+            sel!(stopFollowing:),
+            mtm,
+        );
         let mask = [
+            plain(&follow),
+            plain(&stay),
             view(named(t("Style"), &grid(&covers, 3, 6.0, mtm), mtm)),
             mask_strength.clone(),
             mask_color.clone(),
             b.slider(Value::MaskRoundness, t("Roundness"), (0.0, 1.0)),
             hint_text(
                 t(
-                    "The mask stays on its place in the recording while the video zooms. It does not follow what scrolls or moves. For passwords and other secrets, a color is safest.",
+                    "The mask stays on its place in the recording while the video zooms. Let it follow if what is below scrolls or moves. For passwords and other secrets, a color is safest.",
                 ),
                 mtm,
             ),
@@ -813,7 +1145,39 @@ impl Panels {
             note,
             mask_strength,
             mask_color,
+            stay,
+            button: Cell::new(0),
+            buttons,
+            clicks,
+            fonts,
+            language,
+            zoom_place,
+            two_sounds,
+            camera_only,
+            no_camera,
+            original,
             mtm,
+        }
+    }
+
+    /// Shows the controls for the clicks of another button.
+    pub fn show_button(&self, number: usize, scene: &Scene) {
+        self.button.set(number);
+        self.show_clicks(scene);
+    }
+
+    fn show_clicks(&self, scene: &Scene) {
+        for (i, button) in self.buttons.iter().enumerate() {
+            mark(button, i == self.button.get());
+        }
+        for (i, own) in self.clicks.iter().enumerate() {
+            let is_shown = i == self.button.get();
+            if let Some(like) = &own.like {
+                like.setHidden(!is_shown);
+            }
+            let is_like = Value::LikeLeft(own.button).read(scene, Selection::Nothing) != 0.0;
+            let has_look = own.button == Button::Left || !is_like;
+            own.look.setHidden(!(is_shown && has_look));
         }
     }
 
@@ -927,7 +1291,7 @@ impl Panels {
     }
 
     /// Makes all controls show what is set.
-    pub fn show(&self, scene: &Scene, selection: Selection) {
+    pub fn show(&self, scene: &Scene, selection: Selection, contents: Contents) {
         for (value, control) in &self.values {
             control.setDoubleValue(value.read(scene, selection));
         }
@@ -940,10 +1304,32 @@ impl Panels {
         {
             self.note.setStringValue(&NSString::from_str(&note.text));
         }
-        if let Some(cover) = cover_of(scene, selection) {
+        if let Some((cover, is_following)) = cover_of(scene, selection) {
             self.mask_strength.setHidden(cover == Cover::Color);
             self.mask_color.setHidden(cover != Cover::Color);
+            self.stay.setHidden(!is_following);
         }
+        self.show_clicks(scene);
+        let note = note_of(scene, selection).and_then(|note| note.font.as_deref());
+        let fonts = [scene.caption_look.font.as_deref(), note];
+        for (button, font) in self.fonts.iter().zip(fonts) {
+            let name = font.unwrap_or(t("From the style"));
+            button.setTitle(&NSString::from_str(name));
+        }
+        let is_still = Value::FollowPointer.read(scene, selection) == 0.0;
+        for row in &self.zoom_place {
+            row.setHidden(!is_still);
+        }
+        for row in &self.two_sounds {
+            row.setHidden(!contents.has_two_sounds);
+        }
+        for row in &self.camera_only {
+            row.setHidden(!contents.has_facecam);
+        }
+        for row in &self.no_camera {
+            row.setHidden(contents.has_facecam);
+        }
+        self.original.setHidden(scene.facecam.file.is_none());
         for row in &self.captions_only {
             row.setHidden(scene.captions.is_empty());
         }
@@ -1018,8 +1404,15 @@ mod tests {
             PointerSize,
             Smoothing,
             Sway,
-            Press,
-            ClickSize,
+            ZoomBlur,
+            PointerBlur,
+            LikeLeft(Button::Right),
+            Press(Button::Left),
+            ClickSize(Button::Left),
+            ClickSeconds(Button::Left),
+            Returns,
+            Closer,
+            Across,
             AlwaysArrow,
             HideIdle,
             KeepSize,
@@ -1064,6 +1457,12 @@ mod tests {
             size: 2.0,
             color: [1.0; 3],
             style: CaptionStyle::Minimal,
+            font: None,
+            bold: false,
+            italic: false,
+            underlined: false,
+            align: Align::Center,
+            entrance: Entrance::Fade,
         }];
         let mark = |shape| Mark {
             start: 0.0,
@@ -1091,6 +1490,7 @@ mod tests {
                 strength: 0.5,
                 color: [1.0; 3],
                 roundness: 0.5,
+                track: Default::default(),
             }),
         ];
         for (value, selection) in [

@@ -185,13 +185,46 @@ fragment float4 click(Pixel in [[stage_in]], constant Quad &q [[buffer(0)]]) {
         cover = smoothstep(0.035 + pixel, 0.035 - pixel, abs(side - 0) )
             * smoothstep(from - pixel, from + pixel, r) * smoothstep(to + pixel, to - pixel, r);
         cover *= saturate(left * 2);
-    } else {                    // A soft light.
+    } else if (q.kind == 4) {   // Two rings, one after the other.
+        for (int i = 0; i < 2; i++) {
+            float own = saturate(done * 1.35 - i * 0.35), rest = 1 - own;
+            float size = 0.12 + 0.82 * (1 - rest * rest);
+            float wide = 0.02 + 0.05 * rest;
+            float ring = smoothstep(wide + pixel, wide - pixel, abs(r - size));
+            cover = max(cover, own > 0 ? ring * rest : 0);
+        }
+    } else if (q.kind == 5) {   // A soft light that goes out.
+        float size = 0.6 + 0.4 * (1 - left * left);
+        cover = 0.7 * left * smoothstep(size, size * 0.2, r);
+    } else {                    // A soft light that stays.
         cover = 0.38 * smoothstep(1.0, 0.55, r);
     }
     return float4(q.color.rgb, 1) * cover * q.opacity;
 }
 
-// `third.x` counts the quarter turns to the right that the picture needs.
+// `turns` counts the quarter turns to the right that the picture needs.
+static float2 turned(float2 at, float turns) {
+    if (turns == 1) {
+        return float2(at.y, 1 - at.x);
+    } else if (turns == 2) {
+        return 1 - at;
+    } else if (turns == 3) {
+        return float2(1 - at.y, at.x);
+    }
+    return at;
+}
+
+// `kind` is 1 for Rec. 601 video, 0 for Rec. 709.
+static float3 to_rgb(float y, float2 chroma, float kind) {
+    float2 c = chroma - 128.0 / 255;
+    y = (y * 255 - 16) / 219;
+    c *= 255.0 / 224;
+    return kind == 1
+        ? float3(y + 1.402 * c.y, y - 0.344136 * c.x - 0.714136 * c.y, y + 1.772 * c.x)
+        : float3(y + 1.5748 * c.y, y - 0.187324 * c.x - 0.468124 * c.y, y + 1.8556 * c.x);
+}
+
+// `third.x` counts the turns of the picture.
 fragment float4 video(Pixel in [[stage_in]], constant Quad &q [[buffer(0)]],
                       texture2d<float> luma [[texture(0)]],
                       texture2d<float> chroma [[texture(1)]]) {
@@ -204,13 +237,8 @@ fragment float4 video(Pixel in [[stage_in]], constant Quad &q [[buffer(0)]],
     float2 at = q.source.xy + (in.position.xy - q.area.xy) / q.area.zw * q.source.zw;
     float2 size = float2(luma.get_width(), luma.get_height());
     float2 pixel = abs(q.source.zw) / q.area.zw;
-    if (q.third.x == 1) {
-        at = float2(at.y, 1 - at.x);
-        pixel = pixel.yx;
-    } else if (q.third.x == 2) {
-        at = 1 - at;
-    } else if (q.third.x == 3) {
-        at = float2(1 - at.y, at.x);
+    at = turned(at, q.third.x);
+    if (q.third.x == 1 || q.third.x == 3) {
         pixel = pixel.yx;
     }
     // A smaller picture averages four places. One would skip lines, and small text would flicker.
@@ -219,12 +247,45 @@ fragment float4 video(Pixel in [[stage_in]], constant Quad &q [[buffer(0)]],
     for (int i = 0; i < 4; i++) {
         y += luma.sample(smooth, at + step * float2(i & 1 ? 1 : -1, i & 2 ? 1 : -1)).r / 4;
     }
-    float2 c = chroma.sample(smooth, at).rg - 128.0 / 255;
-    y = (y * 255 - 16) / 219;
-    c *= 255.0 / 224;
-    // 1 for Rec. 601 video, 0 for Rec. 709.
-    float3 rgb = q.kind == 1
-        ? float3(y + 1.402 * c.y, y - 0.344136 * c.x - 0.714136 * c.y, y + 1.772 * c.x)
-        : float3(y + 1.5748 * c.y, y - 0.187324 * c.x - 0.468124 * c.y, y + 1.8556 * c.x);
+    float3 rgb = to_rgb(y, chroma.sample(smooth, at).rg, q.kind);
     return float4(saturate(rgb), 1) * cover * q.opacity;
+}
+
+// The same while it moves from `second` to `color`, as a camera would see it. `third.y` is the
+// radius of the corners, compared with the shorter side, and `softness` how many moments count.
+fragment float4 video_moving(Pixel in [[stage_in]], constant Quad &q [[buffer(0)]],
+                             texture2d<float> luma [[texture(0)]],
+                             texture2d<float> chroma [[texture(1)]]) {
+    constexpr sampler smooth(filter::linear, address::clamp_to_edge);
+    float2 here = in.position.xy;
+    // Other moments for each pixel, or single copies of sharp edges could be seen.
+    float shift = noise(here) * 255 + 0.5;
+    int count = int(q.softness);
+    float4 sum = 0;
+    for (int i = 0; i < count; i++) {
+        float4 area = mix(q.second, q.color, (i + shift) / count);
+        float cover = saturate(0.5 - outside(here, area, q.third.y * min(area.z, area.w)));
+        if (cover > 0) {
+            float2 at = turned(q.source.xy + (here - area.xy) / area.zw * q.source.zw, q.third.x);
+            float3 rgb = to_rgb(luma.sample(smooth, at).r, chroma.sample(smooth, at).rg, q.kind);
+            sum += float4(saturate(rgb), 1) * cover;
+        }
+    }
+    return sum / count;
+}
+
+// A picture that moves from `second.xy` to `second.zw`, in its own widths and heights.
+fragment float4 sprite_moving(Pixel in [[stage_in]], constant Quad &q [[buffer(0)]],
+                              texture2d<float> image [[texture(0)]]) {
+    constexpr sampler smooth(filter::linear, mip_filter::linear, address::clamp_to_edge);
+    float shift = noise(in.position.xy) * 255 + 0.5;
+    int count = int(q.softness);
+    float4 sum = 0;
+    for (int i = 0; i < count; i++) {
+        float2 at = in.at - mix(q.second.xy, q.second.zw, (i + shift) / count);
+        if (all(at >= 0) && all(at <= 1)) {
+            sum += image.sample(smooth, at, level(q.kind));
+        }
+    }
+    return sum / count * q.opacity;
 }

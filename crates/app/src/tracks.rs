@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use editor::cuts::Cuts;
-use editor::scene::{Cover, Scene, Shape};
+use editor::scene::{Caption, Cover, Scene, Shape};
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::*;
@@ -54,6 +54,7 @@ enum Hold {
 enum Grab {
     Time,
     Zoom(usize, Hold),
+    Caption(usize, Hold),
     /// A text, an arrow, a picture or a mask.
     Overlay(Selection, Hold),
     Sound(usize, Hold),
@@ -220,6 +221,22 @@ fn green() -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(0.13, 0.62, 0.44, 1.0)
 }
 
+fn orange() -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(0.80, 0.49, 0.10, 1.0)
+}
+
+/// Moves a caption, and its words with it. If only one end moves, they stay where they are heard.
+fn move_caption(caption: &mut Caption, (start, end): (f64, f64), is_whole: bool) {
+    let by = start - caption.start;
+    if is_whole {
+        for word in &mut caption.words {
+            word.start += by;
+            word.end += by;
+        }
+    }
+    (caption.start, caption.end) = (start, end);
+}
+
 /// A text, an arrow, a picture or a mask in the timeline.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Overlay {
@@ -327,22 +344,42 @@ impl Tracks {
         end + BOTTOM
     }
 
-    /// Top and height of the row with this number below the zooms.
-    fn lane(number: usize) -> (f64, f64) {
+    /// Top and height of the row with this number below the zooms and the captions.
+    fn lane(scene: &Scene, number: usize) -> (f64, f64) {
+        let before = if scene.captions.is_empty() { 0 } else { 1 };
+        Self::row(before + number)
+    }
+
+    /// The one below the zooms with this number.
+    fn row(number: usize) -> (f64, f64) {
         let first = ZOOMS.0 + ZOOMS.1 + GAP;
         (first + number as f64 * (ROW + GAP), ROW)
     }
 
+    /// The captions, if there are any.
+    fn caption_row(scene: &Scene) -> Option<(f64, f64)> {
+        (!scene.captions.is_empty()).then(|| Self::row(0))
+    }
+
     fn sound_row(scene: &Scene) -> (f64, f64) {
         let lanes = overlays(scene).iter().map(|overlay| overlay.lane + 1).max();
-        Self::lane(lanes.unwrap_or(0))
+        Self::lane(scene, lanes.unwrap_or(0))
+    }
+
+    /// Where the captions are that can be seen.
+    fn captions(&self, studio: &Studio, scene: &Scene, row: (f64, f64)) -> Vec<(usize, NSRect)> {
+        let ranges = scene.captions.iter().map(|own| (own.start, own.end));
+        let mut areas = self.pieces(studio, ranges, row);
+        let width = self.bounds().size.width;
+        areas.retain(|(_, area)| right(*area) > 0.0 && area.origin.x < width);
+        areas
     }
 
     /// Where the texts, arrows, pictures and masks are. Cuts can split one into several pieces.
     fn overlay_areas(&self, studio: &Studio, scene: &Scene) -> Vec<(Overlay, NSRect)> {
         let mut areas = Vec::new();
         for overlay in overlays(scene) {
-            let row = Self::lane(overlay.lane);
+            let row = Self::lane(scene, overlay.lane);
             for (_, area) in self.pieces(studio, [overlay.range].into_iter(), row) {
                 areas.push((overlay, area));
             }
@@ -552,6 +589,11 @@ impl Tracks {
                 let end = end(area, moment - scene.zooms[i].start);
                 return (Grab::Zoom(i, end), Selection::Zoom(i));
             }
+        } else if let Some(row) = Self::caption_row(&scene).filter(|row| is_in(*row)) {
+            if let Some((i, area)) = hit(self.captions(studio, &scene, row)) {
+                let end = end(area, moment - scene.captions[i].start);
+                return (Grab::Caption(i, end), Selection::Caption(i));
+            }
         } else if point.y >= ZOOMS.0 + ZOOMS.1 && point.y < sounds.0 {
             let areas = self.overlay_areas(studio, &scene).into_iter().rev();
             let is_hit = |(_, area): &(Overlay, NSRect)| {
@@ -616,7 +658,8 @@ impl Tracks {
         if !is_ruler {
             studio.select(selection);
         }
-        if matches!(grab, Grab::Time | Grab::Move(_)) {
+        // The text of a caption can be changed while it is on screen.
+        if matches!(grab, Grab::Time | Grab::Move(_) | Grab::Caption(..)) {
             studio.go_to(self.time(studio, point.x));
         }
     }
@@ -669,6 +712,21 @@ impl Tracks {
                 let zoom = &mut zooms[i];
                 (zoom.start, zoom.end) = pull((zoom.start, zoom.end), end, moment, room);
                 studio.set_zooms(zooms);
+            }
+            Grab::Caption(i, end) => {
+                let cuts = studio.cuts();
+                let moment = cuts.to_recording(time);
+                studio.change(|scene| {
+                    let captions = &mut scene.captions;
+                    let (first, last) = cuts.source_of(captions[i].start);
+                    // Like zooms, there is only one at a time.
+                    let before = i.checked_sub(1).map_or(0.0, |i| captions[i].end);
+                    let after = captions.get(i + 1).map_or(f64::INFINITY, |next| next.start);
+                    let room = (first.max(before), last.min(after));
+                    let old = (captions[i].start, captions[i].end);
+                    let new = pull(old, end, moment, room);
+                    move_caption(&mut captions[i], new, matches!(end, Hold::Whole(_)));
+                });
             }
             Grab::Overlay(selection, end) => {
                 let cuts = studio.cuts();
@@ -751,9 +809,16 @@ impl Tracks {
             let is_selected = studio.selection() == Selection::Zoom(i);
             self.draw_block(area, &name, &accent(), is_selected);
         }
+        if let Some(row) = Self::caption_row(&scene) {
+            self.draw_row(row);
+            for (i, area) in self.captions(studio, &scene, row) {
+                let is_selected = studio.selection() == Selection::Caption(i);
+                self.draw_block(area, &scene.captions[i].text, &orange(), is_selected);
+            }
+        }
         let overlays = self.overlay_areas(studio, &scene);
         let sounds_row = Self::sound_row(&scene);
-        let mut row = Self::lane(0);
+        let mut row = Self::lane(&scene, 0);
         while row.0 < sounds_row.0 {
             self.draw_row(row);
             row.0 += ROW + GAP;
@@ -1030,6 +1095,26 @@ mod tests {
         assert_eq!(pull(range, Hold::Start, 5.9, room), (5.5, 6.0));
         assert_eq!(pull(range, Hold::End, 9.0, room), (4.0, 8.0));
         assert_eq!(pull(range, Hold::End, 0.0, room), (4.0, 4.5));
+    }
+
+    #[test]
+    fn a_caption_takes_its_words_along() {
+        let word = |start, end| editor::scene::Word {
+            start,
+            end,
+            text: "a".into(),
+        };
+        let mut caption = Caption {
+            start: 1.0,
+            end: 3.0,
+            text: "a a".into(),
+            words: vec![word(1.0, 2.0), word(2.0, 3.0)],
+        };
+        move_caption(&mut caption, (2.5, 4.5), true);
+        assert_eq!(caption.words, [word(2.5, 3.5), word(3.5, 4.5)]);
+        move_caption(&mut caption, (2.0, 5.0), false);
+        assert_eq!((caption.start, caption.end), (2.0, 5.0));
+        assert_eq!(caption.words[0], word(2.5, 3.5));
     }
 
     #[test]
