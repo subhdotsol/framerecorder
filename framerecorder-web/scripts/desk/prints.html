@@ -1,0 +1,94 @@
+<!doctype html>
+<!-- Everything printed or written in the footer's desk scene. Each .t is one texture. -->
+<meta charset="utf-8">
+<link href="https://fonts.googleapis.com/css2?family=Caveat:wght@500;700&family=Inter+Tight:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=block" rel="stylesheet">
+<style>
+*{box-sizing:border-box;margin:0}body{background:transparent;font-family:"Inter Tight";color:#17181c}
+.t{position:relative;overflow:hidden;margin:20px}.h{font-family:Caveat;font-weight:500}
+#story{width:920px;height:1080px;background:#fdfcf9;padding:52px 56px}
+#story h1{font:700 62px/1 Caveat}#story .g{display:grid;grid-template-columns:1fr 1fr;gap:34px 36px;margin-top:34px}
+#story svg{width:100%;display:block}#story p{font:500 36px/1.05 Caveat;margin-top:10px;color:#33363f}
+#photo{width:600px;height:710px;background:#fff;padding:34px 34px 0}
+#photo .p{height:510px;background:url(../../public/art/arcade.webp) 50% 42%/ 245% auto;position:relative}
+#photo .h{font-size:54px;text-align:center;margin-top:28px}
+#receipt{width:600px;height:940px;background:#fefefd;padding:112px 46px 0;font:400 27px/1.7 "JetBrains Mono"}
+#receipt b{font-weight:600}#receipt .r{display:flex;justify-content:space-between}#receipt hr{border:0;border-top:3px dashed #c9cbd2;margin:20px 0}
+#stamp{position:absolute;right:26px;top:330px;transform:rotate(-13deg);border:8px solid #2f9e5e;color:#2f9e5e;border-radius:14px;font:700 58px/1 "Inter Tight";letter-spacing:2px;padding:14px 20px;opacity:.82}
+#grid{width:920px;height:920px;background:#fbfcff;background-image:linear-gradient(#d5e0f3 2px,transparent 2px),linear-gradient(90deg,#d5e0f3 2px,transparent 2px);background-size:46px 46px}
+#shots{width:840px;height:980px;background:linear-gradient(90deg,transparent 108px,#e58b7c 108px 111px,transparent 111px 117px,#e58b7c 117px 120px,transparent 120px),repeating-linear-gradient(#fdf0a4 0 63px,#a9c3dd 63px 66px);background-position:0 0,0 96px;padding:28px 0 0 146px;font:500 58px/66px Caveat;color:#2c3350}
+#shots b{font-size:70px;line-height:74px}#shots s{text-decoration:none;position:relative}#shots s:after{content:"";position:absolute;left:-6px;right:-10px;top:56%;height:5px;border-radius:9px;background:#d93a2b;transform:rotate(-1.4deg)}
+#bug{width:360px;height:360px;background:linear-gradient(#f0d83c,#fbe94f 18%,#fdee62);font:700 92px/.95 Caveat;padding:92px 0 0 44px;color:#2b2a24}
+#smile{width:360px;height:360px;background:linear-gradient(#f3a9bb,#f9bccb 18%,#fac3d0);font:700 84px/.95 Caveat;padding:64px 0 0 44px;color:#3a2530}
+.fr{position:relative;overflow:hidden;background-size:cover;background-position:center}
+.app{position:absolute;left:14%;top:13%;width:72%;height:74%;background:#fff;border-radius:5px;overflow:hidden;box-shadow:0 5px 14px #0006;transform-origin:78% 40%}
+.app i{position:absolute;background:#e4e5ea;border-radius:3px}.app .s{left:0;top:0;bottom:0;width:22%;background:#f1f1f4;border-radius:0}.app .b{background:#1c1e24;border-radius:4px}
+#contact{width:1240px;height:1290px;background:#f8f8f6;padding:46px 40px}
+.strip{position:relative;height:280px;margin-bottom:22px;background:#0c0b0b;display:flex;gap:9px;padding:44px 12px;align-items:stretch}
+.strip .fr{flex:1;border-radius:2px}.strip svg{position:absolute;inset:0;width:100%;height:100%}
+#film{width:2400px;height:840px}#film svg{position:absolute;inset:0}
+#film .fr{position:absolute;top:132px;width:864px;height:576px;filter:invert(1) sepia(.75) saturate(1.7) hue-rotate(-14deg) brightness(.95) contrast(.8)}
+#slate{width:1200px;height:780px;background:#1b1c1e;color:#e9e9e4;font-weight:600;font-size:21px;letter-spacing:1px}
+#slate .row{display:flex;border-bottom:4px solid #dcdcd6}#slate .row>span{border-right:4px solid #dcdcd6;padding:12px 18px;position:relative;flex:1}#slate .row>span:last-child{border:0}
+#slate em{position:absolute;left:26px;bottom:2px;font:700 82px/1 Caveat;letter-spacing:0;color:#f4f4ef;filter:url(#chalk)}#slate .big em{font-size:128px;left:50%;transform:translateX(-50%);bottom:0}
+#slate u{text-decoration:none;display:inline-block;margin-right:30px;opacity:.9}#slate .on{outline:4px solid #f4f4ef;outline-offset:7px;border-radius:20px;filter:url(#chalk)}
+.dust{position:absolute;inset:0;width:100%;height:100%;mix-blend-mode:screen}
+#stick{width:1500px;height:180px;background:repeating-linear-gradient(118deg,#efeee8 0 128px,#1a1b1d 128px 256px)}
+#can{width:1100px;height:2136px;background:#d6321f;color:#fff;font-weight:700}
+#can>*{position:absolute}
+#ring{width:900px;height:900px;background:#111214}
+#sd{width:520px;height:560px;background:#1c4bd1;color:#fff;padding:38px 40px;font-weight:700}
+#cmd,#rec{width:300px;height:300px;background:transparent}
+#eng{width:700px;height:90px;background:#d93a2b;color:#fff;font:600 44px/90px "Inter Tight";padding-left:60px}
+</style>
+<div class="t" id="story"><h1>Storyboard, demo video</h1><div class="g" id="sg"></div></div>
+<div class="t" id="photo"><div class="p"></div><div class="h">final cut, take 3</div></div>
+<div class="t" id="receipt"><div style="text-align:center"><b>FRAME RECORDER</b><br>export</div><hr>
+<div class="r"><span>file</span><span>demo.mp4</span></div><div class="r"><span>length</span><span>0:42</span></div><div class="r"><span>zooms</span><span>2</span></div><div class="r"><span>captions</span><span>on</span></div><hr><div class="r"><b>price</b><b>$0.00</b></div><hr>
+<div style="text-align:center">nothing uploaded</div><div id="stamp">EXPORTED</div></div>
+<div class="t" id="grid"><svg viewBox="0 0 920 920" fill="none" stroke="#2c3350" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+<text x="60" y="112" class="h" font-size="66" font-weight="700" fill="#2c3350" stroke="none">zoom in on the button!</text>
+<path d="M62 176c180-6 500 4 792-3 5 60 2 120 4 176-260 6-540-3-794 2-4-60 2-120-2-175Z"/><path d="M64 232c260 3 520-4 792 0"/><path d="M96 262h170M96 296h120"/><rect x="560" y="268" width="180" height="54" rx="14" fill="#d93a2b22" stroke="#d93a2b"/>
+<path stroke="#d93a2b" d="M652 236c76-8 160 14 158 60s-90 62-172 58-142-28-136-66 70-54 168-50"/><path stroke="#d93a2b" d="M470 460c10-60 40-84 92-104M524 348l40 6-16 38"/>
+<text x="300" y="520" class="h" font-size="58" fill="#d93a2b" stroke="none">slow here</text>
+<path d="M62 600h800M62 580v40M262 588v24M462 588v24M662 588v24M862 580v40"/></svg></div>
+<div class="t" id="shots"><b>Shot list</b><br><s>open the invoice</s><br><s>click send</s><br><s>zoom on the button</s><br>say what it does<br>add captions<br>export, share</div>
+<div class="t" id="bug">it won’t<br>save!</div>
+<div class="t" id="smile">smile at<br>the end</div>
+<div class="t" id="contact"></div>
+<div class="t" id="film"></div>
+<svg width="0" height="0" style="position:absolute"><filter id="chalk" x="-10%" y="-10%" width="120%" height="120%"><feTurbulence type="fractalNoise" baseFrequency=".55" numOctaves="2" seed="3" result="n"/><feDisplacementMap in="SourceGraphic" in2="n" scale="5" result="d"/><feColorMatrix in="n" type="matrix" values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 -5 0 0 3.5" result="m"/><feComposite in="d" in2="m" operator="in"/></filter>
+<filter id="dust"><feTurbulence type="fractalNoise" baseFrequency=".004 .011" numOctaves="5" seed="8"/><feColorMatrix type="matrix" values="0 0 0 0 .9  0 0 0 0 .9  0 0 0 0 .88  0 1.5 0 0 -.62"/></filter>
+<filter id="grit"><feTurbulence type="fractalNoise" baseFrequency=".9 .06" numOctaves="3" seed="5"/><feColorMatrix type="matrix" values="0 0 0 0 .62  0 0 0 0 .5  0 0 0 0 .38  0 6 0 0 -4.1"/></filter></svg>
+<div class="t" id="slate">
+<div class="row" style="height:128px"><span style="padding-top:52px">PROD.<em style="left:150px">Demo video</em></span></div>
+<div class="row big" style="height:236px"><span>ROLL<em>A1</em></span><span>SCENE<em>4</em></span><span>TAKE<em>3</em></span></div>
+<div class="row" style="height:124px"><span>DIRECTOR<em style="left:200px">You</em></span></div>
+<div class="row" style="height:124px"><span>CAMERA<em style="left:200px">Your Mac</em></span></div>
+<div class="row" style="height:168px;border:0"><span style="flex:1.2">DATE<em>today</em></span><span style="padding-top:34px;line-height:52px"><u>DAY</u><u>NITE</u><u class="on">INT</u><u>EXT</u><br><u>MOS</u><u class="on">SYNC</u></span></div>
+<svg class="dust"><rect width="100%" height="100%" filter="url(#dust)" opacity=".34"/></svg></div>
+<div class="t" id="stick"><svg style="position:absolute;inset:0;width:100%;height:100%"><rect width="100%" height="100%" filter="url(#grit)" opacity=".5"/></svg></div>
+<div class="t" id="can">
+<div style="left:0;top:0;width:1100px;height:250px;background:#17181b"></div><div style="left:70px;top:62px;font-size:128px;line-height:1;letter-spacing:-5px">Frame</div><div style="left:760px;top:92px;font-size:44px;line-height:1.05;font-weight:500">screen<br>film</div>
+<div style="left:0;top:250px;width:1100px;height:22px;background:#f7c948"></div>
+<div style="left:56px;top:300px;font-size:400px;line-height:.86;letter-spacing:-22px">400</div>
+<div style="left:800px;top:330px;font-size:120px;line-height:.9">36</div><div style="left:804px;top:446px;font-size:42px;font-weight:500">takes</div>
+<div style="left:0;top:720px;width:1100px;height:420px;background:#d9dbde"></div><div style="left:0;top:720px;width:1100px;height:210px;background:repeating-linear-gradient(90deg,#17181b 0 183px,#d9dbde 183px 366px)"></div>
+<div style="left:70px;top:1190px;font-size:40px;font-weight:500;line-height:1.4">Load in soft light.<br>Records what you click.</div></div>
+<div class="t" id="ring"><svg viewBox="0 0 900 900"><defs><path id="c" d="M450 450m-376 0a376 376 0 1 1 752 0a376 376 0 1 1-752 0"/></defs><text fill="#eceef2" font-family="Inter Tight" font-weight="600" font-size="50" letter-spacing="6"><textPath href="#c" startOffset="6%">FRAME LENS  50mm  1:1.8</textPath><textPath href="#c" startOffset="60%">MADE FOR SCREENS</textPath></text></svg></div>
+<div class="t" id="sd"><div style="font-size:60px;line-height:1;letter-spacing:-2px">Frame<br>Recorder</div><div style="position:absolute;left:40px;bottom:36px;font-size:104px;letter-spacing:-5px;line-height:1">64<span style="font-size:46px;letter-spacing:0"> GB</span></div></div>
+<div class="t" id="cmd"><svg viewBox="0 0 24 24" fill="none" stroke="#24262c" stroke-width="1.7" style="padding:62px"><path d="M15 6v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3"/></svg></div>
+<div class="t" id="rec"><svg viewBox="0 0 300 300"><circle cx="150" cy="150" r="76" fill="none" stroke="#fff" stroke-width="16"/><circle cx="150" cy="150" r="42" fill="#fff"/></svg></div>
+<div class="t" id="eng">Frame Recorder  HB 2</div>
+<script>
+const F=(body)=>`<svg viewBox="0 0 380 232" fill="none" stroke="#33363f" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8c120-3 250 2 368-2 3 74-1 148 2 218-122 5-250-1-369 2C4 152 9 80 6 8Z"/>${body}</svg>`;
+const W='<path d="M52 44h276v150H52zM52 72h276"/><circle cx="68" cy="58" r="4"/><circle cx="84" cy="58" r="4"/>',P=(x,y)=>`<path fill="#33363f" d="M${x} ${y}l0 40 11-10 8 17 9-5-8-16 15-1z"/>`;
+sg.innerHTML=[[W+'<path d="M76 100h90M76 122h60"/><circle cx="296" cy="166" r="13" stroke="#d93a2b" fill="#d93a2b"/>','1. press record'],[W+'<rect x="210" y="118" width="86" height="34" rx="8"/>'+P(262,134),'2. click the button'],['<path d="M30 30h320v172H30"/><rect x="104" y="78" width="180" height="70" rx="16" stroke="#d93a2b"/>'+P(214,112)+'<path stroke="#d93a2b" d="M60 60l-24-22M320 60l24-22M60 176l-24 22M320 176l24 22"/>','3. zoom!'],[W+'<path d="M80 176h210"/><circle cx="296" cy="150" r="22"/>','4. captions + face'],[W,'5.'],[W,'6.']].map(([a,b])=>`<div>${F(a)}<p>${b}</p></div>`).join('');
+const art=n=>`url(../../public/art/${n}.webp)`, gr=(a,b)=>`linear-gradient(150deg,${a},${b})`;
+const app=(z,sent)=>`<div class="app" style="transform:scale(${z})"><i class="s"></i>${[18,30,42,54].map((y,i)=>`<i style="left:4%;top:${y}%;width:${12-i%2*3}%;height:4%"></i>`).join('')}${[14,28,42,56,70].map((y,i)=>`<i style="left:26%;top:${y}%;width:5%;height:8%;border-radius:50%;background:${['#c07a9c','#6fa07f','#c2a45a','#dcdde3','#dcdde3'][i]}"></i><i style="left:33%;top:${y+2}%;width:${16-i%3*3}%;height:4%"></i>`).join('')}<i style="left:62%;top:15%;width:16%;height:4%"></i><i style="left:62%;top:23%;width:26%;height:11%;background:#24262c"></i><i class="b" style="left:62%;top:40%;width:20%;height:11%;${sent?'background:#2f9e5e':''}"></i>${[60,70,80].map(y=>`<i style="left:62%;top:${y}%;width:30%;height:3%"></i>`).join('')}</div>`;
+const BG=[art('wall'),gr('#f4b36a','#c94b39'),art('press'),gr('#8fb4f0','#2f4fd0'),gr('#fbe38a','#e0a030'),gr('#93d3b4','#2f8a63'),gr('#a6dbe6','#3a8aa3'),gr('#f3c6d1','#c9647c')];
+const fr=(k,z,sent,st='')=>`<div class="fr" style="background-image:${BG[k%8]};${st}">${app(z,sent)}</div>`;
+const perf=(w,h,n,ph,pw,off,fill)=>Array.from({length:n},(_,i)=>[off,h-off-ph].map(y=>`<rect x="${(i+.5)*w/n-pw/2}" y="${y}" width="${pw}" height="${ph}" rx="${pw*.18}" fill="${fill}"/>`).join('')).join('');
+const Z=[[1,1,1.35,1.7],[1.7,1.5,1.2,1],[1,1.3,1.7,1.1]];
+contact.innerHTML=[0,1,2,3].map(r=>`<div class="strip">${[0,1,2,3].map(i=>fr(Math.floor((r*4+i)/2)+r,Z[r%3][i],r==1||i==3)).join('')}<svg viewBox="0 0 1160 280">${perf(1160,280,32,17,20,20,'#f4f4f1')}<g fill="#f0a23a" font-family="JetBrains Mono" font-weight="600" font-size="12">${[0,1,2,3].map(i=>`<text x="${40+i*288}" y="14">FRAME 400</text><text x="${200+i*288}" y="276">${r*4+i+1} ▸ ${r*4+i+1}A</text>`).join('')}</g></svg></div>`).join('')+'<svg style="position:absolute;left:318px;top:26px" width="320" height="310" fill="none" stroke="#e23a28" stroke-width="13" stroke-linecap="round" filter="url(#chalk)"><path d="M60 46c80-30 200-20 222 66s-14 168-128 176S14 226 20 134 80 30 178 32"/></svg>';
+film.innerHTML=`<svg viewBox="0 0 2400 840"><defs><mask id="holes"><path fill="#fff" d="M0 0H2400V840H0z"/>${perf(2400,840,21,66,47,48,'#000')}</mask></defs><rect width="2400" height="840" fill="#8d4a20" mask="url(#holes)"/><g fill="#f2b04c" font-family="JetBrains Mono" font-weight="600" font-size="32"><text x="300" y="36">FRAME 400</text><text x="1300" y="36">FRAME 400</text><text x="480" y="828">7 ▸ 7A</text><text x="1460" y="828">8 ▸ 8A</text></g></svg>`+[60,972,1884].map((x,i)=>fr(i*2+1,[1,1.6,2.2][i],i,`left:${x}px`)).join('');
+</script>

@@ -1,26 +1,181 @@
+/* The faux UI kit sits above Tailwind's reset and below its utilities. */
+@layer theme, base, stageshow, components, utilities;
+
 @import "tailwindcss";
 
 :root {
+  color-scheme: light;
+
   --background: #ffffff;
-  --foreground: #171717;
+  --surface: #f3f3f8;
+  --foreground: #111111;
+  --muted: #56565e;
+  --line: #e3e3ec;
+
+  /* The artwork's two colors, for small things beside it */
+  --ink-blue: #2f4fd0;
+  --ember: #ee5a3a;
+
+  --primary: #d93a2b;
+  --primary-foreground: #ffffff;
 }
 
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
-}
+  --color-muted: var(--muted);
+  --color-line: var(--line);
+  --color-surface: var(--surface);
+  --color-ink-blue: var(--ink-blue);
+  --color-ember: var(--ember);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+  --font-sans: var(--font-inter-tight), system-ui, sans-serif;
+  --font-hand: var(--font-caveat), cursive;
+
+  /* Size, line height and tracking travel together. */
+  --text-display: 3.5rem;
+  --text-display--line-height: 3.3125rem;
+  --text-display--letter-spacing: -0.07rem;
+  --text-display-sm: 2.25rem;
+  --text-display-sm--line-height: 2.25rem;
+  --text-display-sm--letter-spacing: -0.045rem;
 }
 
 body {
   background: var(--background);
   color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  font-family: var(--font-sans);
 }
+
+html {
+  scroll-behavior: smooth;
+  scroll-padding-top: 5rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+}
+
+@layer components {
+  /* Raised: one light from above, one contact shadow, one soft lift. */
+  .chip {
+    background: rgb(249 249 249 / 0.9);
+    box-shadow:
+      0 1px 1.1px rgb(0 0 0 / 0.05),
+      0 0 0 1px rgb(0 0 0 / 0.02),
+      0 4px 10px -4px rgb(0 0 0 / 0.2),
+      inset 0 1px 4px rgb(255 255 255 / 0.25);
+  }
+
+  /* Buttons share one build: a lit top lip, inner shade along the foot, a thin
+     rim. The primary is two shades of the red, the secondary a white pill. */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 999px;
+    font-weight: 500;
+    white-space: nowrap;
+    transition: --btn-from 0.15s ease-out, --btn-to 0.15s ease-out, scale 0.15s ease-out;
+    background: linear-gradient(to bottom, var(--btn-from), var(--btn-to));
+  }
+  .btn:active { scale: 0.96; }
+  .btn:focus-visible { outline: 2px solid var(--btn-focus, var(--primary)); outline-offset: 3px; }
+
+  .btn-primary {
+    --btn-from: #e6523f;
+    --btn-to: #c92d1f;
+    color: var(--primary-foreground);
+    box-shadow:
+      0 0 0 1px rgb(168 32 20 / 0.75),
+      inset 0 1px 0 rgb(255 255 255 / 0.45),
+      inset 0 -2px 3px rgb(0 0 0 / 0.18),
+      0 2px 6px rgb(0 0 0 / 0.12);
+  }
+  .btn-primary:hover { --btn-from: #dc4735; --btn-to: #bd2719; }
+
+  .btn-secondary {
+    --btn-from: #ffffff;
+    --btn-to: #ffffff;
+    color: var(--foreground);
+    box-shadow:
+      0 0 0 1px rgb(0 0 0 / 0.08),
+      inset 0 -2px 3px rgb(0 0 0 / 0.04),
+      0 1px 2px rgb(0 0 0 / 0.06);
+  }
+  .btn-secondary:hover { --btn-from: #f4f4f5; --btn-to: #f4f4f5; }
+
+  /* A word that changes in place: every choice is stacked in one grid cell. The
+     new one rises in, the old one keeps going up. "idle" waits below, unseen. */
+  .cycler {
+    display: inline-grid;
+    & > * {
+      grid-area: 1 / 1;
+      opacity: 0;
+      transition: translate 0.38s cubic-bezier(0.23, 1, 0.32, 1), scale 0.38s cubic-bezier(0.23, 1, 0.32, 1), opacity 0.2s ease-out, filter 0.25s ease-out;
+    }
+    & > [data-state="in"] { opacity: 1; }
+    & > [data-state="idle"] { transition: none; }
+  }
+  .cycler-word[data-state="idle"] { translate: 0 0.32em; filter: blur(4px); }
+  .cycler-word[data-state="out"] { translate: 0 -0.32em; filter: blur(4px); }
+  .cycler-art { width: 1.12em; height: 1.12em; margin-top: -0.06em; }
+  .cycler-art[data-state="idle"] { translate: 0 45%; scale: 0.7; }
+  .cycler-art[data-state="out"] { translate: 0 -40%; scale: 0.8; }
+
+  /* Flat, because it can't be pressed. Set the text color; the fill follows. */
+  .badge {
+    background: color-mix(in srgb, currentColor 9%, white);
+    box-shadow: inset 0 0 0 1px rgb(0 0 0 / 0.08);
+  }
+}
+
+/* Registered so the button gradient can fade on hover */
+@property --btn-from { syntax: "<color>"; inherits: false; initial-value: #ffffff; }
+@property --btn-to { syntax: "<color>"; inherits: false; initial-value: #ffffff; }
+
+.export-ring { animation: export-ring 2.5s cubic-bezier(0.4, 0.1, 0.5, 1) both; }
+@keyframes export-ring {
+  from { stroke-dashoffset: 100; }
+  to { stroke-dashoffset: 0; }
+}
+
+/* The page arriving: each part rises and comes into focus, a beat after the one
+   above it. Fills backwards only, so nothing keeps a filter once it has landed.
+   The glass parts carry it themselves: on a parent it would switch their glass off. */
+@media (prefers-reduced-motion: no-preference) {
+  .arrive, .fr-hero .ss-stage {
+    animation:
+      arrive var(--for) cubic-bezier(0, 0, 0.2, 1) var(--after) backwards,
+      arrive-focus var(--focus, var(--for)) linear var(--after) backwards;
+  }
+  .arrive-nav { --for: 280ms; --after: 0ms; --rise: 0px; --haze: 0px; }
+  .arrive-pill { --for: 560ms; --after: 160ms; --rise: 16px; --haze: 9px; }
+  .arrive-title { --for: 660ms; --after: 260ms; --rise: 24px; --haze: 14px; }
+  .arrive-text { --for: 560ms; --after: 465ms; --rise: 16px; --haze: 9px; }
+  .arrive-actions { --for: 500ms; --after: 650ms; --rise: 10px; --haze: 6px; }
+  .fr-hero .ss-stage { --for: 640ms; --focus: 420ms; --after: 800ms; --rise: 22px; --haze: 4px; }
+  .arrive-roses { --for: 900ms; --after: 800ms; }
+  /* Large pictures only fade, which costs almost nothing to draw */
+  .arrive-nav, .arrive-roses { animation-name: arrive-fade, none; }
+}
+/* The roses: the film grows, then a sharper still takes its place. Until a script
+   says which, the still waits, and shows by itself if none ever does. */
+.roses video { visibility: hidden; }
+@media (prefers-reduced-motion: no-preference) {
+  .roses img { animation: arrive-fade 0.6s ease-out 9s backwards; }
+  .roses[data-stage="grow"] video, .roses[data-stage="done"] video { visibility: visible; }
+  .roses[data-stage="grow"] img { animation: none; opacity: 0; }
+  .roses[data-stage="done"] img { animation: rose-settle 0.5s ease-out backwards; }
+  .roses[data-stage="still"] img { animation: rose-settle 0.9s ease-out backwards; }
+  .rose-shadow { animation: arrive-fade 4.5s ease-in-out 2.2s backwards; }
+}
+@keyframes rose-settle { from { opacity: 0; } }
+
+@keyframes arrive { from { opacity: 0; translate: 0 var(--rise); } }
+@keyframes arrive-focus { from { filter: blur(var(--haze)); } }
+@keyframes arrive-fade { from { opacity: 0; } }
