@@ -1,6 +1,6 @@
 # Frame Recorder
 
-A screen recorder and video editor for the Mac. The download is 2.3 MB, it starts in well under a second, and it sits in about 30 MB of memory while you browse your recordings.
+A screen recorder and video editor for the Mac. The download is 10.5 MB, it starts in well under a second, and it sits in about 30 MB of memory while you browse your recordings.
 
 I wanted something that records my screen, zooms in where I click and makes the result look good, without shipping a whole browser to do it. So Frame Recorder is written in Rust and talks to macOS directly. There is no Electron, no account and no upload. Your videos stay on your Mac.
 
@@ -22,7 +22,7 @@ When you stop, the editor opens with your recording in it.
 - Split, trim, reorder and repeat clips. Speed them up to 16×, or slow them down, without the voice changing pitch.
 - Add other videos, music, text, arrows and pictures. Drag them to where you want them.
 - Hide passwords and other private things with a blur, large pixels or a solid color. Masks and arrows stay on their spot while the video zooms.
-- Wallpapers, gradients or your own picture behind the video, with padding, blur, shadow and round corners.
+- 26 built-in wallpapers, gradients or your own picture behind the video, with padding, blur, shadow and round corners.
 - Move, resize and reshape the camera picture, or turn it off.
 - Captions from what you say, in ten styles, or as an SRT file. macOS does this on your Mac.
 - Crop, and pick a shape: 16:9, 9:16, 1:1 and so on.
@@ -36,7 +36,7 @@ Nothing you do in the editor touches the original recording. You can undo everyt
 
 **The rest**
 
-- A library to search, rename and delete your recordings.
+- A library of all your videos. Click one to edit it, also if it came from a phone or another app. An export is always a new file next to it.
 - Light and dark mode, 13 languages, and keyboard shortcuts you can change.
 
 ## Small and fast
@@ -47,8 +47,8 @@ Measured on an M2 Pro with 16 GB of memory:
 
 | | |
 |---|---|
-| Download | 2.3 MB |
-| App on disk | 4 MB |
+| Download | 10.5 MB, most of it wallpapers |
+| App on disk | 12 MB |
 | Start, until the controls are on screen | 0.3 to 0.6 seconds |
 | Opening a recording in the editor | about 1 second |
 | Memory with the library open | 27 to 35 MB |
@@ -113,4 +113,4 @@ Found a bug or have an idea? Open an issue.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The wallpaper photos have [their own licenses](crates/app/wallpapers/CREDITS.md).
