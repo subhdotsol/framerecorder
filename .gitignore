@@ -4,3 +4,6 @@
 
 # Build output
 /target/
+
+# macOS folder settings
+.DS_Store
