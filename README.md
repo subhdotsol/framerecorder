@@ -1,6 +1,6 @@
 # Frame Recorder
 
-A screen recorder and video editor for the Mac. The download is 10.5 MB, it starts in well under a second, and it sits in about 30 MB of memory while you browse your recordings.
+A screen recorder and video editor for the Mac. The download is 10.1 MB, it starts in well under a second, and it sits in about 30 MB of memory while you browse your recordings.
 
 I wanted something that records my screen, zooms in where I click and makes the result look good, without shipping a whole browser to do it. So Frame Recorder is written in Rust and talks to macOS directly. There is no Electron, no account and no upload. Your videos stay on your Mac.
 
@@ -47,7 +47,7 @@ Measured on an M2 Pro with 16 GB of memory:
 
 | | |
 |---|---|
-| Download | 10.5 MB, most of it wallpapers |
+| Download | 10.1 MB, most of it wallpapers |
 | App on disk | 12 MB |
 | Start, until the controls are on screen | 0.3 to 0.6 seconds |
 | Opening a recording in the editor | about 0.2 seconds |
