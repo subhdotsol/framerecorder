@@ -1,6 +1,6 @@
 //! The panels of the editor: what can be set, and the controls for it.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::path::PathBuf;
 
 use block2::RcBlock;
@@ -25,30 +25,6 @@ const MARGIN: f64 = 16.0;
 const INNER: f64 = WIDTH - 2.0 * MARGIN;
 const TILE: NSSize = NSSize::new(43.0, 32.0);
 
-const GRADIENTS: [(Color, Color); 10] = [
-    ([0.36, 0.42, 0.95], [0.87, 0.45, 0.76]),
-    ([0.13, 0.32, 0.86], [0.29, 0.78, 0.93]),
-    ([0.98, 0.55, 0.38], [0.93, 0.27, 0.48]),
-    ([0.09, 0.62, 0.52], [0.55, 0.85, 0.45]),
-    ([0.99, 0.79, 0.42], [0.96, 0.49, 0.37]),
-    ([0.42, 0.18, 0.66], [0.13, 0.13, 0.42]),
-    ([0.89, 0.91, 0.95], [0.70, 0.76, 0.86]),
-    ([0.17, 0.19, 0.24], [0.05, 0.06, 0.09]),
-    ([0.98, 0.80, 0.86], [0.72, 0.78, 0.99]),
-    ([0.05, 0.45, 0.47], [0.02, 0.12, 0.25]),
-];
-const COLORS: [Color; 10] = [
-    [1.0, 1.0, 1.0],
-    [0.93, 0.94, 0.96],
-    [0.55, 0.57, 0.62],
-    [0.15, 0.15, 0.17],
-    [0.0, 0.0, 0.0],
-    [0.15, 0.39, 0.92],
-    [0.08, 0.60, 0.42],
-    [0.97, 0.75, 0.18],
-    [0.92, 0.29, 0.24],
-    [0.56, 0.27, 0.85],
-];
 const MARKS: [Color; 6] = [
     [0.23, 0.51, 0.96],
     [0.99, 0.83, 0.20],
@@ -383,11 +359,10 @@ impl Choice {
 }
 
 /// The color wells, by their tag.
-pub const BACKGROUND_WELL: isize = 0;
-pub const CLICK_WELL: isize = 1;
-pub const CAPTION_WELL: isize = 2;
-pub const NOTE_WELL: isize = 3;
-pub const MARK_WELL: isize = 4;
+pub const CLICK_WELL: isize = 0;
+pub const CAPTION_WELL: isize = 1;
+pub const NOTE_WELL: isize = 2;
+pub const MARK_WELL: isize = 3;
 
 pub const TABS: [(&str, &str); 4] = [
     ("photo", later("Scene")),
@@ -414,10 +389,6 @@ pub struct Panels {
     /// The pages that have their samples.
     drawn: RefCell<Vec<usize>>,
     pictures: Retained<NSStackView>,
-    colors: Retained<NSStackView>,
-    kinds: [Retained<NSButton>; 2],
-    /// Whether pictures or colors are shown for the background.
-    kind: Cell<isize>,
     pub make_captions: Retained<NSButton>,
     /// The text of the caption on screen, to correct it.
     pub caption: Retained<NSTextField>,
@@ -488,7 +459,7 @@ impl Builder<'_> {
         let mut views: Vec<Retained<NSView>> = Vec::new();
         for color in MARKS {
             let button = self.picture(choice(color), t("Color"), size);
-            button.setImage(Some(&swatch(color, color, size)));
+            button.setImage(Some(&swatch(color, size)));
             views.push(Retained::into_super(Retained::into_super(button)));
         }
         views.push(Retained::into_super(Retained::into_super(self.well(well))));
@@ -537,36 +508,9 @@ impl Panels {
         let quarter = NSSize::new((INNER - 18.0) / 4.0, 28.0);
 
         // Scene. The pictures come later, because making them takes a moment.
-        let kinds = [later("Pictures"), later("Colors")]
-            .map(|name| text_button(t(name), half, target, sel!(chooseBackgroundKind:), mtm));
-        kinds[0].setTag(0);
-        kinds[1].setTag(1);
         let pictures = stack(&[], false, 6.0, mtm);
-        let mut tiles = Vec::new();
-        for (from, to) in GRADIENTS {
-            let background = Background::Gradient {
-                from,
-                to,
-                angle: 45.0,
-            };
-            let button = b.picture(Choice::Background(background), t("Gradient"), TILE);
-            button.setImage(Some(&swatch(from, to, TILE)));
-            tiles.push(button);
-        }
-        for color in COLORS {
-            let background = Background::Color(color);
-            let button = b.picture(Choice::Background(background), t("Color"), TILE);
-            button.setImage(Some(&swatch(color, color, TILE)));
-            tiles.push(button);
-        }
-        let other = label(t("Any other color"), 12.0, false, 0.75, mtm);
-        let other = stack(&[&other, &b.well(BACKGROUND_WELL)], true, 10.0, mtm);
-        let colors = stack(&[&grid(&tiles, 5, 6.0, mtm), &other], false, 10.0, mtm);
-        let kind = stack(&[&kinds[0], &kinds[1]], true, 6.0, mtm);
         let scene = [
-            view(kind),
             view(pictures.clone()),
-            view(colors.clone()),
             b.slider(Value::Padding, t("Padding"), (0.0, 0.3)),
             b.slider(Value::Blur, t("Background blur"), (0.0, 1.0)),
             b.slider(Value::Shadow, t("Shadow"), (0.0, 1.0)),
@@ -855,7 +799,7 @@ impl Panels {
         ];
         let mask = b.page(t("Mask"), &mask);
 
-        let panels = Self {
+        Self {
             pages: vec![
                 scene, pointer, camera, captions, zoom, clip, sound, text, arrow, picture, mask,
             ],
@@ -863,9 +807,6 @@ impl Panels {
             choices: RefCell::new(b.choices),
             drawn: RefCell::default(),
             pictures,
-            colors,
-            kinds,
-            kind: Cell::new(0),
             make_captions: make,
             caption,
             captions_only: captions_only.into(),
@@ -873,18 +814,6 @@ impl Panels {
             mask_strength,
             mask_color,
             mtm,
-        };
-        panels.show_kind(0);
-        panels
-    }
-
-    /// Shows the pictures or the colors for the background.
-    pub fn show_kind(&self, kind: isize) {
-        self.kind.set(kind);
-        self.pictures.setHidden(kind != 0);
-        self.colors.setHidden(kind == 0);
-        for button in &self.kinds {
-            mark(button, button.tag() == kind);
         }
     }
 
@@ -999,7 +928,6 @@ impl Panels {
 
     /// Makes all controls show what is set.
     pub fn show(&self, scene: &Scene, selection: Selection) {
-        self.show_kind(self.kind.get());
         for (value, control) in &self.values {
             control.setDoubleValue(value.read(scene, selection));
         }

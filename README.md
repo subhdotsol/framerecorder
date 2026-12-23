@@ -22,7 +22,7 @@ When you stop, the editor opens with your recording in it. Library, editor and s
 - Split, trim, reorder and repeat clips. Speed them up to 16×, or slow them down, without the voice changing pitch.
 - Add other videos, music, text, arrows and pictures. Drag them to where you want them.
 - Hide passwords and other private things with a blur, large pixels or a solid color. Masks and arrows stay on their spot while the video zooms.
-- 26 built-in wallpapers, gradients or your own picture behind the video, with padding, blur, shadow and round corners.
+- 26 built-in wallpapers or your own picture behind the video, with padding, blur, shadow and round corners.
 - Move, resize and reshape the camera picture, or turn it off.
 - Captions from what you say, in ten styles, or as an SRT file. macOS does this on your Mac.
 - Crop, and pick a shape: 16:9, 9:16, 1:1 and so on.

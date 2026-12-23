@@ -2,7 +2,7 @@
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
-use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::*;
 use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString};
 
@@ -328,21 +328,11 @@ pub fn scrolling(content: &NSView, margin: f64, mtm: MainThreadMarker) -> Retain
     scroll
 }
 
-/// A square with two colors, from the top left to the bottom right.
-pub fn swatch(from: [f32; 3], to: [f32; 3], size: NSSize) -> Retained<NSImage> {
-    let color = |[r, g, b]: [f32; 3]| {
-        NSColor::colorWithSRGBRed_green_blue_alpha(r.into(), g.into(), b.into(), 1.0)
-    };
+/// A square in one color.
+pub fn swatch([r, g, b]: [f32; 3], size: NSSize) -> Retained<NSImage> {
     let draw = block2::RcBlock::new(move |area: NSRect| {
-        let shape = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(area, 7.0, 7.0);
-        let colors = NSGradient::initWithStartingColor_endingColor(
-            NSGradient::alloc(),
-            &color(from),
-            &color(to),
-        );
-        if let Some(colors) = colors {
-            colors.drawInBezierPath_angle(&shape, -45.0);
-        }
+        NSColor::colorWithSRGBRed_green_blue_alpha(r.into(), g.into(), b.into(), 1.0).setFill();
+        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(area, 7.0, 7.0).fill();
         objc2::runtime::Bool::YES
     });
     NSImage::imageWithSize_flipped_drawingHandler(size, false, &draw)

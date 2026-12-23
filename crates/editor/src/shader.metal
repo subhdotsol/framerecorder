@@ -13,7 +13,6 @@ struct Quad {
     float opacity;
     float grow;     // How far the drawing reaches beyond the area, in pixels.
     float kind;     // A number that means something else in each function.
-    float2 direction;
     float softness; // How gradually the edge ends, in pixels.
     float angle;    // Turns the area around `pivot`.
     float2 pivot;
@@ -43,16 +42,9 @@ static float outside(float2 at, float4 area, float radius) {
     return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - radius;
 }
 
-// Hides the steps that a gradient has in 8 bits.
+// Hides the steps between colors that are close, which 8 bits would show.
 static float noise(float2 at) {
     return (fract(52.9829189 * fract(dot(at, float2(0.06711056, 0.00583715)))) - 0.5) / 255;
-}
-
-fragment float4 gradient(Pixel in [[stage_in]], constant Quad &q [[buffer(0)]]) {
-    float2 at = in.position.xy / q.canvas - 0.5;
-    float reach = (abs(q.direction.x) + abs(q.direction.y)) / 2;
-    float part = saturate(dot(at, q.direction) / reach / 2 + 0.5);
-    return float4(mix(q.color.rgb, q.second.rgb, part) + noise(in.position.xy), 1);
 }
 
 // Folds of silk in three colors, one behind the other. `kind` makes each picture different.

@@ -272,11 +272,6 @@ define_class!(
             self.select(Selection::Nothing);
         }
 
-        #[unsafe(method(chooseBackgroundKind:))]
-        fn choose_background_kind(&self, button: &NSButton) {
-            self.panels(|panels| panels.show_kind(button.tag()));
-        }
-
         #[unsafe(method(changeValue:))]
         fn change_value(&self, control: &NSControl) {
             let value = self.panels(|panels| {
@@ -310,8 +305,7 @@ define_class!(
                 panels::NOTE_WELL => Choice::NoteColor(color).apply(scene, selection),
                 panels::MARK_WELL => Choice::MarkColor(color).apply(scene, selection),
                 panels::CLICK_WELL => scene.pointer.click_color = color,
-                panels::CAPTION_WELL => scene.caption_look.color = color,
-                _ => scene.background = Background::Color(color),
+                _ => scene.caption_look.color = color,
             });
         }
 

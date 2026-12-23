@@ -5,7 +5,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::cuts::Part;
 
@@ -20,13 +20,6 @@ pub const EXTENSION: &str = "edit.json";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Background {
-    Color(Color),
-    /// From the first to the last color, in the direction of `angle` in degrees.
-    Gradient {
-        from: Color,
-        to: Color,
-        angle: f32,
-    },
     /// One of our own wallpapers, which are drawn and not loaded.
     Waves(usize),
     /// A picture that comes with the app, by its file name. The app may be moved.
@@ -346,6 +339,7 @@ pub enum Pace {
 #[serde(default, rename_all = "camelCase")]
 pub struct Scene {
     pub version: u32,
+    #[serde(deserialize_with = "known_background")]
     pub background: Background,
     /// How blurred the background is, from 0 to 1.
     pub blur: f32,
@@ -372,6 +366,13 @@ pub struct Scene {
     pub marks: Vec<Mark>,
     pub captions: Vec<Caption>,
     pub caption_look: Captions,
+}
+
+/// Edits from before 0.2.3 can have a color or a gradient. They get the usual wallpaper, so that
+/// everything else in them still opens.
+fn known_background<'a, D: Deserializer<'a>>(saved: D) -> Result<Background, D::Error> {
+    let saved = serde_json::Value::deserialize(saved)?;
+    Ok(serde_json::from_value(saved).unwrap_or(Background::Waves(0)))
 }
 
 impl Default for Scene {
@@ -430,5 +431,24 @@ mod tests {
         let scene: Scene = serde_json::from_str(text).unwrap();
         assert_eq!(scene.parts, [Part::new(1.0, 2.0)]);
         assert!(scene.marks.is_empty() && scene.connects_zooms);
+    }
+
+    #[test]
+    fn a_background_that_is_gone_keeps_the_rest_of_the_edit() {
+        let gradient = r#"{"gradient":{"from":[0.3,0.4,0.9],"to":[0.8,0.4,0.7],"angle":45.0}}"#;
+        for (saved, expected) in [
+            (gradient, Background::Waves(0)),
+            (r#"{"color":[1.0,1.0,1.0]}"#, Background::Waves(0)),
+            (r#"{"waves":3}"#, Background::Waves(3)),
+            (
+                r#"{"included":"Lake.heic"}"#,
+                Background::Included("Lake.heic".into()),
+            ),
+            (r#"{"image":"/a.jpg"}"#, Background::Image("/a.jpg".into())),
+        ] {
+            let text = format!(r#"{{"background":{saved},"padding":0.2}}"#);
+            let scene: Scene = serde_json::from_str(&text).unwrap();
+            assert_eq!((scene.background, scene.padding), (expected, 0.2));
+        }
     }
 }

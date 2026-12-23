@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
 
 use objc2::rc::Retained;
@@ -70,8 +70,8 @@ pub const WAVES: [[Color; 3]; 16] = [
     [[0.14, 0.27, 0.22], [0.25, 0.46, 0.33], [0.66, 0.77, 0.49]],
 ];
 
-/// Has to match `Quad` in the shader.
-#[repr(C)]
+/// Has to match `Quad` in the shader, also in its size.
+#[repr(C, align(16))]
 #[derive(Clone, Copy, Default)]
 struct Quad {
     area: [f32; 4],
@@ -84,7 +84,6 @@ struct Quad {
     opacity: f32,
     grow: f32,
     kind: f32,
-    direction: [f32; 2],
     softness: f32,
     angle: f32,
     pivot: [f32; 2],
@@ -134,7 +133,6 @@ pub struct Renderer {
     device: Retained<Device>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     cache: CFRetained<CVMetalTextureCache>,
-    gradient: Pipeline,
     waves: Pipeline,
     blurred: Pipeline,
     click: Pipeline,
@@ -188,7 +186,6 @@ impl Renderer {
         let motion = Motion::new(&log, &scene, length);
         Ok(Self {
             cache: texture_cache(&device)?,
-            gradient: pipeline("gradient")?,
             waves: pipeline("waves")?,
             blurred: pipeline("blurred")?,
             click: pipeline("click")?,
@@ -547,58 +544,18 @@ impl Renderer {
         commands: &ProtocolObject<dyn MTLCommandBuffer>,
     ) -> Result<Texture, Reason> {
         let canvas = [self.size.0 as f32, self.size.1 as f32];
-        let opaque = |[r, g, b]: Color| [r, g, b, 1.0];
         let size = (self.size.0 as usize, self.size.1 as usize);
-        let whole = whole(canvas);
-        let file = match &self.scene.background {
-            Background::Image(path) => Some(path.clone()),
-            Background::Included(name) => Some(included_folder().join(name)),
-            _ => None,
+        let open = |path: &Path| {
+            let image = paint::image(&self.device, path, size);
+            image.ok_or_else(|| format!("the background {} cannot be opened", path.display()))
         };
-        let sharp = match (file, &self.scene.background) {
-            (Some(path), _) => {
-                let image = paint::image(&self.device, &path, size);
-                let name = path.display();
-                image.ok_or_else(|| format!("the background {name} cannot be opened"))?
-            }
-            (None, drawn) => {
-                let (pipeline, quad) = match drawn {
-                    Background::Color(color) => {
-                        let color = opaque(*color);
-                        let second = color;
-                        let direction = [1.0, 0.0];
-                        (
-                            &self.gradient,
-                            Quad {
-                                color,
-                                second,
-                                direction,
-                                ..whole
-                            },
-                        )
-                    }
-                    Background::Gradient { from, to, angle } => {
-                        let (y, x) = angle.to_radians().sin_cos();
-                        let (color, second) = (opaque(*from), opaque(*to));
-                        let direction = [x, y];
-                        (
-                            &self.gradient,
-                            Quad {
-                                color,
-                                second,
-                                direction,
-                                ..whole
-                            },
-                        )
-                    }
-                    Background::Waves(number) => (&self.waves, waves(*number, canvas)),
-                    Background::Included(_) | Background::Image(_) => {
-                        unreachable!("handled above")
-                    }
-                };
+        let sharp = match &self.scene.background {
+            Background::Image(path) => open(path)?,
+            Background::Included(name) => open(&included_folder().join(name))?,
+            Background::Waves(number) => {
                 let levels = size.0.max(size.1).ilog2() as usize + 1;
                 let target = new_texture(&self.device, size, levels, MTLStorageMode::Private)?;
-                draw_into(commands, &target, pipeline, &quad, &[])?;
+                draw_into(commands, &target, &self.waves, &waves(*number, canvas), &[])?;
                 target
             }
         };
@@ -610,7 +567,7 @@ impl Renderer {
         let target = new_texture(&self.device, size, 1, MTLStorageMode::Private)?;
         let quad = Quad {
             softness: blur * BLUR * canvas[0].min(canvas[1]),
-            ..whole
+            ..whole(canvas)
         };
         draw_into(commands, &target, &self.blurred, &quad, &[&sharp])?;
         Ok(target)
