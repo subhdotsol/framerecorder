@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
 use block2::RcBlock;
-use editor::samples::Samples;
+use editor::samples::{Samples, included_folder};
 use editor::scene::*;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, Bool, Sel};
@@ -931,7 +931,7 @@ impl Panels {
         }
     }
 
-    /// Lists the wallpapers: ours, the user's own, and those of macOS. Small versions of them are
+    /// Lists the wallpapers: ours, those that come with the app, the user's own, and those of macOS. Small versions of them are
     /// loaded in the background.
     pub fn fill_pictures(&self, samples: Option<&Samples>) {
         for row in self.pictures.arrangedSubviews() {
@@ -965,15 +965,17 @@ impl Panels {
                 samples.and_then(|s| s.wallpaper(number, pixels)).as_deref(),
             );
         }
-        let files = library::wallpapers();
+        let included = library::pictures(&included_folder()).into_iter();
+        let included = included.map(|file| {
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            (Background::Included(name.into_owned()), file)
+        });
+        let files = library::wallpapers().into_iter();
+        let files = files.map(|file| (Background::Image(file.clone()), file));
         let mut waiting: Vec<(PathBuf, isize)> = Vec::new();
-        for file in files {
-            let name = file
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            let button = tile(Background::Image(file.clone()), &name);
+        for (background, file) in included.chain(files) {
+            let name = file.file_stem().unwrap_or_default().to_string_lossy();
+            let button = tile(background, &name);
             waiting.push((file, button.tag()));
         }
         self.pictures

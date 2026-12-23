@@ -12,6 +12,7 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp crates/app/Info.plist "$app/Contents/"
 cp crates/app/AppIcon.icns "$app/Contents/Resources/"
+cp -R crates/app/wallpapers "$app/Contents/Resources/Wallpapers"
 cp target/release/framerecorder "$app/Contents/MacOS/"
 if [ -n "$SIGN" ]; then
 	codesign --force --sign "$SIGN" "$app"

@@ -293,16 +293,18 @@ pub fn remove_other_pictures(videos: &[PathBuf]) -> io::Result<()> {
 
 /// The user's own wallpapers, and then those of macOS that are on this Mac in full size.
 pub fn wallpapers() -> Vec<PathBuf> {
-    let list = |folder: &Path| {
-        let files = fs::read_dir(folder).into_iter().flatten();
-        let files = files.filter_map(|file| Some(file.ok()?.path()));
-        let mut files: Vec<_> = files.filter(|file| is_picture(file)).collect();
-        files.sort();
-        files
-    };
-    let mut all = wallpaper_folder().map_or_else(|_| Vec::new(), |folder| list(&folder));
-    all.extend(list(Path::new("/System/Library/Desktop Pictures")));
+    let mut all = wallpaper_folder().map_or_else(|_| Vec::new(), |folder| pictures(&folder));
+    all.extend(pictures(Path::new("/System/Library/Desktop Pictures")));
     all
+}
+
+/// The pictures in `folder`, by name.
+pub fn pictures(folder: &Path) -> Vec<PathBuf> {
+    let files = fs::read_dir(folder).into_iter().flatten();
+    let files = files.filter_map(|file| Some(file.ok()?.path()));
+    let mut files: Vec<_> = files.filter(|file| is_picture(file)).collect();
+    files.sort();
+    files
 }
 
 fn is_picture(file: &Path) -> bool {

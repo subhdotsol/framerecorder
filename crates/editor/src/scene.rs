@@ -29,6 +29,8 @@ pub enum Background {
     },
     /// One of our own wallpapers, which are drawn and not loaded.
     Waves(usize),
+    /// A picture that comes with the app, by its file name. The app may be moved.
+    Included(String),
     Image(PathBuf),
 }
 

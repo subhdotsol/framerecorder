@@ -17,6 +17,7 @@ use crate::marks::Space;
 use crate::motion::{Motion, View};
 use crate::paint::{self, CaptionSpace, Device, PointerImage, Texture};
 use crate::reel::Reel;
+use crate::samples::included_folder;
 use crate::scene::{Background, ClickEffect, Color, Cover, Mark, Note, Point, Scene, Shape};
 
 pub type Reason = String;
@@ -546,13 +547,18 @@ impl Renderer {
         let opaque = |[r, g, b]: Color| [r, g, b, 1.0];
         let size = (self.size.0 as usize, self.size.1 as usize);
         let whole = whole(canvas);
-        let sharp = match &self.scene.background {
-            Background::Image(path) => {
-                let image = paint::image(&self.device, path, size);
+        let file = match &self.scene.background {
+            Background::Image(path) => Some(path.clone()),
+            Background::Included(name) => Some(included_folder().join(name)),
+            _ => None,
+        };
+        let sharp = match (file, &self.scene.background) {
+            (Some(path), _) => {
+                let image = paint::image(&self.device, &path, size);
                 let name = path.display();
                 image.ok_or_else(|| format!("the background {name} cannot be opened"))?
             }
-            drawn => {
+            (None, drawn) => {
                 let (pipeline, quad) = match drawn {
                     Background::Color(color) => {
                         let color = opaque(*color);
@@ -583,7 +589,9 @@ impl Renderer {
                         )
                     }
                     Background::Waves(number) => (&self.waves, waves(*number, canvas)),
-                    Background::Image(_) => unreachable!("handled above"),
+                    Background::Included(_) | Background::Image(_) => {
+                        unreachable!("handled above")
+                    }
                 };
                 let levels = size.0.max(size.1).ilog2() as usize + 1;
                 let target = new_texture(&self.device, size, levels, MTLStorageMode::Private)?;

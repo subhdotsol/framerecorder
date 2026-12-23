@@ -1,6 +1,6 @@
 //! Small pictures of wallpapers, pointers and caption styles, to choose from.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 
 use objc2::rc::Retained;
@@ -107,6 +107,13 @@ pub fn save(picture: &CGImage, path: &Path) -> bool {
     }
 }
 
+/// The pictures that come with the app. There are none if it does not run from its bundle.
+pub fn included_folder() -> PathBuf {
+    let app = std::env::current_exe().unwrap_or_default();
+    let contents = app.parent().and_then(Path::parent);
+    contents.map_or_else(PathBuf::new, |folder| folder.join("Resources/Wallpapers"))
+}
+
 /// The height of the picture at `path`, compared with its width.
 pub fn shape_of(path: &Path) -> Option<f32> {
     // Large enough that rounding does not change its shape.
@@ -115,6 +122,9 @@ pub fn shape_of(path: &Path) -> Option<f32> {
     Some(CGImage::height(small) as f32 / CGImage::width(small) as f32)
 }
 
+/// Previews inside of picture files are about this large.
+const PREVIEW: i32 = 160;
+
 /// A small version of the picture at `path`, at most `side` pixels wide and high. It does not
 /// load the whole picture if the file has a preview.
 pub fn picture(path: &Path, side: i32) -> Option<CFRetained<CGImage>> {
@@ -122,11 +132,17 @@ pub fn picture(path: &Path, side: i32) -> Option<CFRetained<CGImage>> {
     // SAFETY: constants, with the types that Image I/O documents for them.
     unsafe {
         let source = CGImageSource::with_url(url.as_ref(), None)?;
+        // Decoding a whole picture takes long, but anything larger would be blurred.
+        let create = if side <= PREVIEW {
+            kCGImageSourceCreateThumbnailFromImageIfAbsent
+        } else {
+            kCGImageSourceCreateThumbnailFromImageAlways
+        };
         let side = CFNumber::new_i32(side);
         let yes: &CFType = kCFBooleanTrue?.as_ref();
         let options = CFDictionary::<CFString, CFType>::from_slices(
             &[
-                kCGImageSourceCreateThumbnailFromImageAlways,
+                create,
                 kCGImageSourceCreateThumbnailWithTransform,
                 kCGImageSourceThumbnailMaxPixelSize,
                 kCGImageSourceShouldCache,

@@ -5,5 +5,8 @@
 # Build output
 /target/
 
+# Large originals. The app gets the small versions in crates/app/wallpapers
+/wallpapers/
+
 # macOS folder settings
 .DS_Store
