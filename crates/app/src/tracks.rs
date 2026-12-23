@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use editor::cuts::Cuts;
-use editor::scene::Scene;
+use editor::scene::{Cover, Scene, Shape};
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::*;
@@ -21,12 +21,14 @@ use crate::widgets::small_symbol;
 
 const SIDE: f64 = 18.0;
 const RULER: f64 = 22.0;
-/// Top and height of each row. Texts and sounds only have one if there are any.
+/// Top and height of each row. The others are only there if something is in them.
 const VIDEO: (f64, f64) = (28.0, 50.0);
 const ZOOMS: (f64, f64) = (86.0, 28.0);
 const ROW: f64 = 28.0;
 const GAP: f64 = 6.0;
 const BOTTOM: f64 = 12.0;
+/// Rows for texts, arrows, pictures and masks at most. More would leave no room for the video.
+const MAX_LANES: usize = 4;
 /// How close to its end something is made longer or shorter instead of moved.
 const EDGE: f64 = 8.0;
 /// A clip is only moved after this many points, so that a click does not change anything.
@@ -52,7 +54,8 @@ enum Hold {
 enum Grab {
     Time,
     Zoom(usize, Hold),
-    Note(usize, Hold),
+    /// A text, an arrow, a picture or a mask.
+    Overlay(Selection, Hold),
     Sound(usize, Hold),
     /// The start or the end of a clip, and what it was on the reel when the drag began.
     Trim {
@@ -217,6 +220,67 @@ fn green() -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(0.13, 0.62, 0.44, 1.0)
 }
 
+/// A text, an arrow, a picture or a mask in the timeline.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Overlay {
+    selection: Selection,
+    /// Seconds on the reel.
+    range: (f64, f64),
+    lane: usize,
+}
+
+fn overlays(scene: &Scene) -> Vec<Overlay> {
+    let notes = scene.notes.iter().map(|note| (note.start, note.end));
+    let notes = notes
+        .enumerate()
+        .map(|(i, range)| (Selection::Note(i), range));
+    let marks = scene.marks.iter().map(|mark| (mark.start, mark.end));
+    let marks = marks
+        .enumerate()
+        .map(|(i, range)| (Selection::Mark(i), range));
+    let mut all: Vec<Overlay> = Vec::new();
+    for (selection, range) in notes.chain(marks) {
+        // The first row with room for it. What does not fit anywhere shares the last one.
+        let is_free = |lane: &usize| {
+            let mut others = all.iter().filter(|other| other.lane == *lane);
+            others.all(|other| range.1 <= other.range.0 || other.range.1 <= range.0)
+        };
+        let lane = (0..MAX_LANES).find(is_free).unwrap_or(MAX_LANES - 1);
+        all.push(Overlay {
+            selection,
+            range,
+            lane,
+        });
+    }
+    all
+}
+
+/// What stands on an overlay, and its color.
+fn describe(scene: &Scene, selection: Selection) -> (String, Retained<NSColor>) {
+    let color =
+        |red, green, blue| NSColor::colorWithSRGBRed_green_blue_alpha(red, green, blue, 1.0);
+    let shape = match selection {
+        Selection::Note(i) => return (scene.notes[i].text.clone(), purple()),
+        Selection::Mark(i) => &scene.marks[i].shape,
+        _ => unreachable!("not an overlay"),
+    };
+    match shape {
+        Shape::Arrow { .. } => (t("Arrow").into(), color(0.85, 0.33, 0.24)),
+        Shape::Picture { path, .. } => {
+            let name = path.file_stem().unwrap_or_default().to_string_lossy();
+            (name.into_owned(), color(0.05, 0.53, 0.62))
+        }
+        Shape::Mask { cover, .. } => {
+            let name = match cover {
+                Cover::Blur => t("Blur"),
+                Cover::Pixels => t("Pixels"),
+                Cover::Color => t("Mask"),
+            };
+            (name.into(), color(0.40, 0.43, 0.50))
+        }
+    }
+}
+
 impl Tracks {
     pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(Ivars {
@@ -254,19 +318,36 @@ impl Tracks {
 
     /// The height that all rows of `scene` need.
     pub fn height_for(scene: &Scene) -> f64 {
-        let rows = usize::from(!scene.notes.is_empty()) + usize::from(!scene.sounds.is_empty());
-        ZOOMS.0 + ZOOMS.1 + rows as f64 * (ROW + GAP) + BOTTOM
+        let (top, height) = Self::sound_row(scene);
+        let end = if scene.sounds.is_empty() {
+            top - GAP
+        } else {
+            top + height
+        };
+        end + BOTTOM
     }
 
-    /// The rows of the texts and of the sounds.
-    fn rows(scene: &Scene) -> ((f64, f64), (f64, f64)) {
-        let notes = ZOOMS.0 + ZOOMS.1 + GAP;
-        let sounds = if scene.notes.is_empty() {
-            notes
-        } else {
-            notes + ROW + GAP
-        };
-        ((notes, ROW), (sounds, ROW))
+    /// Top and height of the row with this number below the zooms.
+    fn lane(number: usize) -> (f64, f64) {
+        let first = ZOOMS.0 + ZOOMS.1 + GAP;
+        (first + number as f64 * (ROW + GAP), ROW)
+    }
+
+    fn sound_row(scene: &Scene) -> (f64, f64) {
+        let lanes = overlays(scene).iter().map(|overlay| overlay.lane + 1).max();
+        Self::lane(lanes.unwrap_or(0))
+    }
+
+    /// Where the texts, arrows, pictures and masks are. Cuts can split one into several pieces.
+    fn overlay_areas(&self, studio: &Studio, scene: &Scene) -> Vec<(Overlay, NSRect)> {
+        let mut areas = Vec::new();
+        for overlay in overlays(scene) {
+            let row = Self::lane(overlay.lane);
+            for (_, area) in self.pieces(studio, [overlay.range].into_iter(), row) {
+                areas.push((overlay, area));
+            }
+        }
+        areas
     }
 
     pub fn set_picture(&self, source: usize, number: usize, picture: Retained<NSImage>) {
@@ -435,7 +516,7 @@ impl Tracks {
     }
 
     fn sounds(&self, studio: &Studio, scene: &Scene) -> Vec<(usize, NSRect)> {
-        let row = Self::rows(scene).1;
+        let row = Self::sound_row(scene);
         let sounds = scene.sounds.iter().enumerate();
         sounds
             .map(|(i, sound)| {
@@ -449,7 +530,7 @@ impl Tracks {
         let scene = studio.scene();
         let time = self.time(studio, point.x);
         let moment = studio.cuts().to_recording(time);
-        let (notes, sounds) = Self::rows(&scene);
+        let sounds = Self::sound_row(&scene);
         let is_in = |(top, height): (f64, f64)| (top..top + height).contains(&point.y);
         // The last one is on top.
         let hit = |areas: Vec<(usize, NSRect)>| {
@@ -471,11 +552,15 @@ impl Tracks {
                 let end = end(area, moment - scene.zooms[i].start);
                 return (Grab::Zoom(i, end), Selection::Zoom(i));
             }
-        } else if is_in(notes) && !scene.notes.is_empty() {
-            let ranges = scene.notes.iter().map(|note| (note.start, note.end));
-            if let Some((i, area)) = hit(self.pieces(studio, ranges, notes)) {
-                let end = end(area, moment - scene.notes[i].start);
-                return (Grab::Note(i, end), Selection::Note(i));
+        } else if point.y >= ZOOMS.0 + ZOOMS.1 && point.y < sounds.0 {
+            let areas = self.overlay_areas(studio, &scene).into_iter().rev();
+            let is_hit = |(_, area): &(Overlay, NSRect)| {
+                (area.origin.x..=right(*area)).contains(&point.x)
+                    && (area.origin.y..=area.origin.y + area.size.height).contains(&point.y)
+            };
+            if let Some((overlay, area)) = areas.into_iter().find(is_hit) {
+                let end = end(area, moment - overlay.range.0);
+                return (Grab::Overlay(overlay.selection, end), overlay.selection);
             }
         } else if is_in(sounds) {
             if let Some((i, area)) = hit(self.sounds(studio, &scene)) {
@@ -585,13 +670,23 @@ impl Tracks {
                 (zoom.start, zoom.end) = pull((zoom.start, zoom.end), end, moment, room);
                 studio.set_zooms(zooms);
             }
-            Grab::Note(i, end) => {
+            Grab::Overlay(selection, end) => {
                 let cuts = studio.cuts();
                 let moment = cuts.to_recording(time);
                 studio.change(|scene| {
-                    let note = &mut scene.notes[i];
-                    let room = cuts.source_of(note.start);
-                    (note.start, note.end) = pull((note.start, note.end), end, moment, room);
+                    let (start, stop) = match selection {
+                        Selection::Note(i) => {
+                            let note = &mut scene.notes[i];
+                            (&mut note.start, &mut note.end)
+                        }
+                        Selection::Mark(i) => {
+                            let mark = &mut scene.marks[i];
+                            (&mut mark.start, &mut mark.end)
+                        }
+                        _ => return,
+                    };
+                    let room = cuts.source_of(*start);
+                    (*start, *stop) = pull((*start, *stop), end, moment, room);
                 });
             }
             Grab::Sound(i, end) => {
@@ -656,14 +751,17 @@ impl Tracks {
             let is_selected = studio.selection() == Selection::Zoom(i);
             self.draw_block(area, &name, &accent(), is_selected);
         }
-        let (notes_row, sounds_row) = Self::rows(&scene);
-        if !scene.notes.is_empty() {
-            self.draw_row(notes_row);
-            let ranges = scene.notes.iter().map(|note| (note.start, note.end));
-            for (i, area) in self.pieces(studio, ranges, notes_row) {
-                let is_selected = studio.selection() == Selection::Note(i);
-                self.draw_block(area, &scene.notes[i].text, &purple(), is_selected);
-            }
+        let overlays = self.overlay_areas(studio, &scene);
+        let sounds_row = Self::sound_row(&scene);
+        let mut row = Self::lane(0);
+        while row.0 < sounds_row.0 {
+            self.draw_row(row);
+            row.0 += ROW + GAP;
+        }
+        for (overlay, area) in overlays {
+            let (name, color) = describe(&scene, overlay.selection);
+            let is_selected = studio.selection() == overlay.selection;
+            self.draw_block(area, &name, &color, is_selected);
         }
         if !scene.sounds.is_empty() {
             self.draw_row(sounds_row);
@@ -932,6 +1030,40 @@ mod tests {
         assert_eq!(pull(range, Hold::Start, 5.9, room), (5.5, 6.0));
         assert_eq!(pull(range, Hold::End, 9.0, room), (4.0, 8.0));
         assert_eq!(pull(range, Hold::End, 0.0, room), (4.0, 4.5));
+    }
+
+    #[test]
+    fn overlays_at_the_same_time_get_rows_of_their_own() {
+        let mark = |start, end| editor::scene::Mark {
+            start,
+            end,
+            shape: Shape::Arrow {
+                from: [0.0, 0.0],
+                to: [1.0, 1.0],
+                width: 1.0,
+                color: [1.0; 3],
+            },
+        };
+        let lanes = |ranges: &[(f64, f64)]| {
+            let scene = Scene {
+                marks: ranges.iter().map(|(a, b)| mark(*a, *b)).collect(),
+                ..Scene::default()
+            };
+            let lanes = overlays(&scene)
+                .iter()
+                .map(|overlay| overlay.lane)
+                .collect();
+            (lanes, Tracks::height_for(&scene))
+        };
+        let (none, empty): (Vec<usize>, f64) = lanes(&[]);
+        assert!(none.is_empty());
+        assert_eq!(
+            lanes(&[(0.0, 2.0), (2.0, 3.0)]),
+            (vec![0, 0], empty + ROW + GAP)
+        );
+        let three = [(0.0, 9.0), (1.0, 2.0), (3.0, 4.0)];
+        assert_eq!(lanes(&three), (vec![0, 1, 1], empty + 2.0 * (ROW + GAP)));
+        assert_eq!(lanes(&[(0.0, 9.0); 6]).0, [0, 1, 2, 3, 3, 3]);
     }
 
     #[test]

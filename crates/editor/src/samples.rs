@@ -107,6 +107,14 @@ pub fn save(picture: &CGImage, path: &Path) -> bool {
     }
 }
 
+/// The height of the picture at `path`, compared with its width.
+pub fn shape_of(path: &Path) -> Option<f32> {
+    // Large enough that rounding does not change its shape.
+    let small = picture(path, 1000)?;
+    let small = Some(&*small);
+    Some(CGImage::height(small) as f32 / CGImage::width(small) as f32)
+}
+
 /// A small version of the picture at `path`, at most `side` pixels wide and high. It does not
 /// load the whole picture if the file has a preview.
 pub fn picture(path: &Path, side: i32) -> Option<CFRetained<CGImage>> {

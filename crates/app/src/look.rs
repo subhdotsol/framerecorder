@@ -42,6 +42,7 @@ pub fn apply(look: &Scene, scene: &mut Scene) {
     scene.extras = own.extras;
     scene.sounds = own.sounds;
     scene.notes = own.notes;
+    scene.marks = own.marks;
 }
 
 pub fn adds_zooms() -> bool {

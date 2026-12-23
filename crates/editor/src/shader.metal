@@ -37,10 +37,10 @@ vertex Pixel corner_of(uint corner [[vertex_id]], constant Quad &q [[buffer(0)]]
 }
 
 // How far `at` is outside of a rectangle with round corners. Negative inside.
-static float outside(float2 at, constant Quad &q) {
-    float2 half_size = q.area.zw / 2;
-    float2 d = abs(at - q.area.xy - half_size) - half_size + q.radius;
-    return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - q.radius;
+static float outside(float2 at, float4 area, float radius) {
+    float2 half_size = area.zw / 2;
+    float2 d = abs(at - area.xy - half_size) - half_size + radius;
+    return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - radius;
 }
 
 // Hides the steps that a gradient has in 8 bits.
@@ -82,38 +82,93 @@ fragment float4 waves(Pixel in [[stage_in]], constant Quad &q [[buffer(0)]]) {
     return float4(saturate(color) + noise(in.position.xy), 1);
 }
 
-// Averages a wide area. `softness` is its radius in pixels.
-fragment float4 blurred(Pixel in [[stage_in]], constant Quad &q [[buffer(0)]],
-                        texture2d<float> image [[texture(0)]]) {
+// Averages a wide area of a picture of this size. `radius` is in its pixels.
+static float3 wide(texture2d<float> image, float2 at, float radius, float2 size) {
     constexpr sampler smooth(filter::linear, mip_filter::linear, address::clamp_to_edge);
-    if (q.softness < 0.5) {
-        return image.sample(smooth, in.at);
-    }
     const int taps = 48;
     // Smaller versions of the picture fill the gaps between the places that are read.
-    float lod = max(0.0, log2(q.softness / 3.2));
+    float lod = max(0.0, log2(radius / 3.2));
     float3 sum = 0;
     float weight = 0;
     for (int i = 0; i < taps; i++) {
         float r = sqrt((i + 0.5) / taps);
         float turn = i * 2.39996;
         float w = exp(-2.0 * r * r);
-        float2 step = float2(cos(turn), sin(turn)) * r * q.softness / q.canvas;
-        sum += image.sample(smooth, in.at + step, level(lod)).rgb * w;
+        float2 step = float2(cos(turn), sin(turn)) * r * radius / size;
+        sum += image.sample(smooth, at + step, level(lod)).rgb * w;
         weight += w;
     }
-    return float4(sum / weight + noise(in.position.xy), 1);
+    return sum / weight;
+}
+
+fragment float4 blurred(Pixel in [[stage_in]], constant Quad &q [[buffer(0)]],
+                        texture2d<float> image [[texture(0)]]) {
+    constexpr sampler smooth(filter::linear, mip_filter::linear, address::clamp_to_edge);
+    if (q.softness < 0.5) {
+        return image.sample(smooth, in.at);
+    }
+    return float4(wide(image, in.at, q.softness, q.canvas) + noise(in.position.xy), 1);
+}
+
+// How much of a pixel a mask covers. `second` is the area of the screen and `third.x` its corners.
+static float masked(float2 at, constant Quad &q) {
+    return saturate(0.5 - outside(at, q.area, q.radius))
+        * saturate(0.5 - outside(at, q.second, q.third.x));
+}
+
+fragment float4 mask_color(Pixel in [[stage_in]], constant Quad &q [[buffer(0)]]) {
+    return float4(q.color.rgb, 1) * masked(in.position.xy, q);
+}
+
+// Hides what is below. `image` is a small version of the whole recording.
+fragment float4 mask_picture(Pixel in [[stage_in]], constant Quad &q [[buffer(0)]],
+                             texture2d<float> image [[texture(0)]]) {
+    constexpr sampler smooth(filter::linear, mip_filter::linear, address::clamp_to_edge);
+    float2 at = q.source.xy + in.at * q.source.zw;
+    float2 size = float2(image.get_width(), image.get_height());
+    float3 color;
+    if (q.kind == 1) {
+        // Squares of the recording, which do not wander while the video zooms.
+        float2 middle = (floor(at * size / q.softness) + 0.5) * q.softness / size;
+        color = image.sample(smooth, middle, level(log2(q.softness))).rgb;
+    } else {
+        color = wide(image, at, q.softness, size) + noise(in.position.xy);
+    }
+    return float4(color, 1) * masked(in.position.xy, q);
+}
+
+static float to_line(float2 at, float2 from, float2 to) {
+    float2 line = to - from;
+    float part = saturate(dot(at - from, line) / max(dot(line, line), 1e-4));
+    return length(at - from - part * line);
+}
+
+// `source` holds both ends in pixels, `radius` half the stroke and `softness` the sides of the tip.
+fragment float4 arrow(Pixel in [[stage_in]], constant Quad &q [[buffer(0)]]) {
+    float2 from = q.source.xy, to = q.source.zw, at = in.position.xy;
+    float2 back = normalize(from - to) * q.softness;
+    float c = cos(0.65), s = sin(0.65);
+    float2 left = to + float2(back.x * c - back.y * s, back.x * s + back.y * c);
+    float2 right = to + float2(back.x * c + back.y * s, -back.x * s + back.y * c);
+    float distance = min(to_line(at, from, to), min(to_line(at, to, left), to_line(at, to, right)));
+    distance -= q.radius;
+    float cover = saturate(0.5 - distance);
+    // A soft shadow keeps it visible on any color.
+    float shade = saturate(1 - distance / (q.radius * 2 + 2));
+    shade *= 0.35 * shade * (1 - cover);
+    return float4(q.color.rgb * cover, cover + shade) * q.opacity;
 }
 
 fragment float4 shadow(Pixel in [[stage_in]], constant Quad &q [[buffer(0)]]) {
-    float part = saturate(1 - outside(in.position.xy, q) / q.grow);
+    float part = saturate(1 - outside(in.position.xy, q.area, q.radius) / q.grow);
     return float4(0, 0, 0, part * part * (3 - 2 * part) * part * q.opacity);
 }
 
 fragment float4 sprite(Pixel in [[stage_in]], constant Quad &q [[buffer(0)]],
                        texture2d<float> image [[texture(0)]]) {
     constexpr sampler smooth(filter::linear, mip_filter::linear, address::clamp_to_edge);
-    return image.sample(smooth, q.source.xy + in.at * q.source.zw) * q.opacity;
+    float cover = q.radius > 0 ? saturate(0.5 - outside(in.position.xy, q.area, q.radius)) : 1;
+    return image.sample(smooth, q.source.xy + in.at * q.source.zw) * cover * q.opacity;
 }
 
 // What a click looks like. `radius` is how far it has got, from 0 to 1.
@@ -148,7 +203,7 @@ fragment float4 video(Pixel in [[stage_in]], constant Quad &q [[buffer(0)]],
                       texture2d<float> luma [[texture(0)]],
                       texture2d<float> chroma [[texture(1)]]) {
     constexpr sampler smooth(filter::linear, address::clamp_to_edge);
-    float distance = outside(in.position.xy, q);
+    float distance = outside(in.position.xy, q.area, q.radius);
     float cover = q.softness > 1 ? smoothstep(0.0, -q.softness, distance) : saturate(0.5 - distance);
     if (cover == 0) {
         discard_fragment();

@@ -108,6 +108,12 @@ pub enum Value {
     ClipVolume,
     SoundVolume,
     NoteSize,
+    ArrowWidth,
+    PictureSize,
+    PictureOpacity,
+    PictureRoundness,
+    MaskStrength,
+    MaskRoundness,
 }
 
 /// Something in the look that a number or a switch changes.
@@ -163,6 +169,30 @@ impl Value {
             },
             Self::NoteSize => match selection {
                 Selection::Note(i) => Number(&mut scene.notes.get_mut(i)?.size),
+                _ => return None,
+            },
+            Self::ArrowWidth => match shape_of(&mut scene.marks, selection)? {
+                Shape::Arrow { width, .. } => Number(width),
+                _ => return None,
+            },
+            Self::PictureSize => match shape_of(&mut scene.marks, selection)? {
+                Shape::Picture { size, .. } => Number(size),
+                _ => return None,
+            },
+            Self::PictureOpacity => match shape_of(&mut scene.marks, selection)? {
+                Shape::Picture { opacity, .. } => Number(opacity),
+                _ => return None,
+            },
+            Self::PictureRoundness => match shape_of(&mut scene.marks, selection)? {
+                Shape::Picture { roundness, .. } => Number(roundness),
+                _ => return None,
+            },
+            Self::MaskStrength => match shape_of(&mut scene.marks, selection)? {
+                Shape::Mask { strength, .. } => Number(strength),
+                _ => return None,
+            },
+            Self::MaskRoundness => match shape_of(&mut scene.marks, selection)? {
+                Shape::Mask { roundness, .. } => Number(roundness),
                 _ => return None,
             },
             // Changed by `write`, because they are not plain numbers.
@@ -237,8 +267,29 @@ pub enum Choice {
     /// Of a text.
     NoteStyle(CaptionStyle),
     NoteColor(Color),
+    /// Of an arrow or a mask.
+    MarkColor(Color),
+    Cover(Cover),
     /// Of a clip.
     Speed(f64),
+}
+
+fn shape_of(marks: &mut [Mark], selection: Selection) -> Option<&mut Shape> {
+    match selection {
+        Selection::Mark(i) => marks.get_mut(i).map(|mark| &mut mark.shape),
+        _ => None,
+    }
+}
+
+/// How the selected mask hides something.
+fn cover_of(scene: &Scene, selection: Selection) -> Option<Cover> {
+    match selection {
+        Selection::Mark(i) => match scene.marks.get(i)?.shape {
+            Shape::Mask { cover, .. } => Some(cover),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn note_of(scene: &Scene, selection: Selection) -> Option<&Note> {
@@ -268,6 +319,16 @@ impl Choice {
             Self::NoteColor(color) => {
                 note_of(scene, selection).is_some_and(|note| note.color == *color)
             }
+            Self::MarkColor(color) => match selection {
+                Selection::Mark(i) => match scene.marks.get(i).map(|mark| &mark.shape) {
+                    Some(Shape::Arrow { color: own, .. } | Shape::Mask { color: own, .. }) => {
+                        own == color
+                    }
+                    _ => false,
+                },
+                _ => false,
+            },
+            Self::Cover(cover) => cover_of(scene, selection) == Some(*cover),
             Self::Speed(speed) => match selection {
                 Selection::Part(i) => scene.parts.get(i).map_or(1.0, |part| part.speed) == *speed,
                 _ => false,
@@ -299,6 +360,19 @@ impl Choice {
                     scene.notes[i].color = color;
                 }
             }
+            Self::MarkColor(color) => {
+                if let Some(Shape::Arrow { color: own, .. } | Shape::Mask { color: own, .. }) =
+                    shape_of(&mut scene.marks, selection)
+                {
+                    *own = color;
+                }
+            }
+            Self::Cover(cover) => {
+                if let Some(Shape::Mask { cover: own, .. }) = shape_of(&mut scene.marks, selection)
+                {
+                    *own = cover;
+                }
+            }
             Self::Speed(speed) => {
                 if let Selection::Part(i) = selection {
                     scene.parts[i].speed = speed;
@@ -313,6 +387,7 @@ pub const BACKGROUND_WELL: isize = 0;
 pub const CLICK_WELL: isize = 1;
 pub const CAPTION_WELL: isize = 2;
 pub const NOTE_WELL: isize = 3;
+pub const MARK_WELL: isize = 4;
 
 pub const TABS: [(&str, &str); 4] = [
     ("photo", later("Scene")),
@@ -327,6 +402,9 @@ pub const ZOOM_PAGE: usize = TABS.len();
 pub const CLIP_PAGE: usize = ZOOM_PAGE + 1;
 pub const SOUND_PAGE: usize = ZOOM_PAGE + 2;
 pub const NOTE_PAGE: usize = ZOOM_PAGE + 3;
+pub const ARROW_PAGE: usize = ZOOM_PAGE + 4;
+pub const PICTURE_PAGE: usize = ZOOM_PAGE + 5;
+pub const MASK_PAGE: usize = ZOOM_PAGE + 6;
 
 pub struct Panels {
     /// One for each tab, and the one for a zoom.
@@ -346,6 +424,9 @@ pub struct Panels {
     pub captions_only: Vec<Retained<NSView>>,
     /// The words of the selected text.
     pub note: Retained<NSTextField>,
+    /// What only one kind of mask needs.
+    mask_strength: Retained<NSView>,
+    mask_color: Retained<NSView>,
     target: Retained<AnyObject>,
     mtm: MainThreadMarker,
 }
@@ -716,8 +797,69 @@ impl Panels {
         ];
         let text = b.page(t("Text"), &text);
 
+        // An arrow, a picture and a mask.
+        let arrow = [
+            hint_text(
+                t(
+                    "Drag the ends to point at something. The arrow stays there while the video zooms.",
+                ),
+                mtm,
+            ),
+            b.slider(Value::ArrowWidth, t("Thickness"), (0.5, 6.0)),
+            view(named(
+                t("Color"),
+                &b.marks(Choice::MarkColor, MARK_WELL),
+                mtm,
+            )),
+            action(t("Duplicate"), sel!(duplicateSelected:)),
+            action(t("Remove Arrow"), sel!(removeSelected:)),
+        ];
+        let arrow = b.page(t("Arrow"), &arrow);
+        let picture = [
+            hint_text(
+                t("Drag the picture to move it, and its corners to resize it."),
+                mtm,
+            ),
+            b.slider(Value::PictureSize, t("Size"), (0.05, 2.0)),
+            b.slider(Value::PictureOpacity, t("Opacity"), (0.05, 1.0)),
+            b.slider(Value::PictureRoundness, t("Roundness"), (0.0, 1.0)),
+            action(t("Duplicate"), sel!(duplicateSelected:)),
+            action(t("Remove Picture"), sel!(removeSelected:)),
+        ];
+        let picture = b.page(t("Picture"), &picture);
+        let covers = [
+            (Cover::Blur, later("Blur")),
+            (Cover::Pixels, later("Pixels")),
+            (Cover::Color, later("Color")),
+        ];
+        let size = NSSize::new(third.width, 28.0);
+        let covers = covers.map(|(cover, name)| b.text(Choice::Cover(cover), t(name), size));
+        let mask_strength = b.slider(Value::MaskStrength, t("Strength"), (0.0, 1.0));
+        let mask_color = view(named(
+            t("Color"),
+            &b.marks(Choice::MarkColor, MARK_WELL),
+            mtm,
+        ));
+        let mask = [
+            view(named(t("Style"), &grid(&covers, 3, 6.0, mtm), mtm)),
+            mask_strength.clone(),
+            mask_color.clone(),
+            b.slider(Value::MaskRoundness, t("Roundness"), (0.0, 1.0)),
+            hint_text(
+                t(
+                    "The mask stays on its place in the recording while the video zooms. It does not follow what scrolls or moves. For passwords and other secrets, a color is safest.",
+                ),
+                mtm,
+            ),
+            action(t("Duplicate"), sel!(duplicateSelected:)),
+            action(t("Remove Mask"), sel!(removeSelected:)),
+        ];
+        let mask = b.page(t("Mask"), &mask);
+
         let panels = Self {
-            pages: vec![scene, pointer, camera, captions, zoom, clip, sound, text],
+            pages: vec![
+                scene, pointer, camera, captions, zoom, clip, sound, text, arrow, picture, mask,
+            ],
             values: b.values,
             choices: RefCell::new(b.choices),
             drawn: RefCell::default(),
@@ -729,6 +871,8 @@ impl Panels {
             caption,
             captions_only: captions_only.into(),
             note,
+            mask_strength,
+            mask_color,
             target: target.retain(),
             mtm,
         };
@@ -867,6 +1011,10 @@ impl Panels {
         {
             self.note.setStringValue(&NSString::from_str(&note.text));
         }
+        if let Some(cover) = cover_of(scene, selection) {
+            self.mask_strength.setHidden(cover == Cover::Color);
+            self.mask_color.setHidden(cover != Cover::Color);
+        }
         for row in &self.captions_only {
             row.setHidden(scene.captions.is_empty());
         }
@@ -988,7 +1136,41 @@ mod tests {
             color: [1.0; 3],
             style: CaptionStyle::Minimal,
         }];
+        let mark = |shape| Mark {
+            start: 0.0,
+            end: 1.0,
+            shape,
+        };
+        scene.marks = vec![
+            mark(Shape::Arrow {
+                from: [0.1, 0.1],
+                to: [0.5, 0.5],
+                width: 2.0,
+                color: [1.0; 3],
+            }),
+            mark(Shape::Picture {
+                path: "a.png".into(),
+                place: [0.5, 0.5],
+                size: 0.4,
+                ratio: 1.0,
+                opacity: 0.5,
+                roundness: 0.5,
+            }),
+            mark(Shape::Mask {
+                area: [0.1, 0.1, 0.2, 0.2],
+                cover: Cover::Blur,
+                strength: 0.5,
+                color: [1.0; 3],
+                roundness: 0.5,
+            }),
+        ];
         for (value, selection) in [
+            (ArrowWidth, Selection::Mark(0)),
+            (PictureSize, Selection::Mark(1)),
+            (PictureOpacity, Selection::Mark(1)),
+            (PictureRoundness, Selection::Mark(1)),
+            (MaskStrength, Selection::Mark(2)),
+            (MaskRoundness, Selection::Mark(2)),
             (ClipVolume, Selection::Part(0)),
             (SoundVolume, Selection::Sound(0)),
             (NoteSize, Selection::Note(0)),

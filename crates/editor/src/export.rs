@@ -256,6 +256,14 @@ fn write(
     options: &ExportSettings,
     progress: &mut dyn FnMut(f32) -> bool,
 ) -> Result<Outcome, Reason> {
+    for mark in &scene.marks {
+        if let scene::Shape::Picture { path, .. } = &mark.shape
+            && crate::samples::picture(path, 1).is_none()
+        {
+            let name = path.display();
+            return Err(format!("the picture {name} is missing or cannot be opened"));
+        }
+    }
     let mut film = Film::open(video, scene, options.long)?;
     let outcome = match options.format {
         Format::Mp4(codec) => write_mp4(&mut film, to, codec, options.fps, progress),

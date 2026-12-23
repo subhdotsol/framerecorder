@@ -5,6 +5,7 @@ pub mod cuts;
 pub mod export;
 mod gif;
 pub mod log;
+pub mod marks;
 pub mod mix;
 pub mod motion;
 mod paint;

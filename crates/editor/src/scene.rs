@@ -274,6 +274,62 @@ pub struct Note {
     pub style: CaptionStyle,
 }
 
+/// How a mask hides what is below it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Cover {
+    #[default]
+    Blur,
+    /// Large squares.
+    Pixels,
+    /// One color, which leaves nothing to guess.
+    Color,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Shape {
+    /// Points at something in the recording, and stays there while the video zooms.
+    Arrow {
+        from: Point,
+        to: Point,
+        /// 1 is thin.
+        width: f32,
+        color: Color,
+    },
+    /// A picture on the finished video, like a logo.
+    Picture {
+        path: PathBuf,
+        /// Its middle.
+        place: Point,
+        /// Its width, compared with the shorter side of the video.
+        size: f32,
+        /// Its height, compared with its width.
+        ratio: f32,
+        opacity: f32,
+        roundness: f32,
+    },
+    /// Hides a part of the recording, also while the video zooms.
+    Mask {
+        /// Left, top, width and height in the whole recording, from 0 to 1.
+        area: [f32; 4],
+        cover: Cover,
+        /// From 0 to 1. Even 0 hides text of a usual size.
+        strength: f32,
+        /// Only for that kind of mask.
+        color: Color,
+        roundness: f32,
+    },
+}
+
+/// Something on the video besides text. Seconds on the reel.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Mark {
+    pub start: f64,
+    pub end: f64,
+    pub shape: Shape,
+}
+
 /// How quickly the video zooms.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -311,6 +367,7 @@ pub struct Scene {
     pub extras: Vec<Extra>,
     pub sounds: Vec<Sound>,
     pub notes: Vec<Note>,
+    pub marks: Vec<Mark>,
     pub captions: Vec<Caption>,
     pub caption_look: Captions,
 }
@@ -335,6 +392,7 @@ impl Default for Scene {
             extras: Vec::new(),
             sounds: Vec::new(),
             notes: Vec::new(),
+            marks: Vec::new(),
             captions: Vec::new(),
             caption_look: Captions::default(),
         }
@@ -369,6 +427,6 @@ mod tests {
         let text = r#"{"version":1,"parts":[{"start":1.0,"end":2.0}],"padding":0.2,"corner":"x"}"#;
         let scene: Scene = serde_json::from_str(text).unwrap();
         assert_eq!(scene.parts, [Part::new(1.0, 2.0)]);
-        assert!(scene.sounds.is_empty() && scene.connects_zooms);
+        assert!(scene.marks.is_empty() && scene.connects_zooms);
     }
 }

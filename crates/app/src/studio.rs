@@ -11,11 +11,14 @@ use dispatch2::{DispatchQueue, DispatchTime};
 use editor::cuts::{Cuts, Part};
 use editor::export::{ExportSettings, Outcome};
 use editor::log::Log;
+use editor::marks::{Space, mark_at};
 use editor::mix;
 use editor::motion::suggest_zooms;
 use editor::preview::Preview;
 use editor::samples::Samples;
-use editor::scene::{Background, CaptionStyle, Extra, Focus, Note, Scene, Sound, Zoom};
+use editor::scene::{
+    Background, CaptionStyle, Cover, Extra, Focus, Mark, Note, Scene, Shape, Sound, Zoom,
+};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -56,6 +59,8 @@ const MAX_STEPS: usize = 100;
 /// Length of a zoom that is added by hand.
 const NEW_ZOOM: f64 = 3.0;
 const NEW_NOTE: f64 = 3.0;
+/// How far from a handle the pointer still takes hold of it.
+const REACH: f64 = 11.0;
 /// Music should not drown a voice.
 const NEW_VOLUME: f64 = 0.6;
 /// Points in the bars of a sound.
@@ -84,7 +89,23 @@ pub enum Selection {
     Zoom(usize),
     Part(usize),
     Note(usize),
+    /// An arrow, a picture or a mask.
+    Mark(usize),
     Sound(usize),
+}
+
+/// A drag on the video.
+pub enum Drag {
+    /// Of a text, by its number and how far its middle is from the pointer.
+    Note(usize, [f32; 2]),
+    Mark {
+        number: usize,
+        /// As it was when the drag began.
+        before: Shape,
+        handle: Option<usize>,
+        from: [f32; 2],
+        space: Space,
+    },
 }
 
 #[derive(Default)]
@@ -239,6 +260,8 @@ define_class!(
             };
             link.setPaused(!is_busy);
             self.show_time();
+            // The video may have zoomed.
+            self.show_handles();
         }
 
         #[unsafe(method(togglePlay:))]
@@ -307,6 +330,7 @@ define_class!(
             let selection = self.selection();
             self.change(|scene| match well.tag() {
                 panels::NOTE_WELL => Choice::NoteColor(color).apply(scene, selection),
+                panels::MARK_WELL => Choice::MarkColor(color).apply(scene, selection),
                 panels::CLICK_WELL => scene.pointer.click_color = color,
                 panels::CAPTION_WELL => scene.caption_look.color = color,
                 _ => scene.background = Background::Color(color),
@@ -434,8 +458,15 @@ define_class!(
                     note.place[1] = (note.place[1] + 0.1).min(0.95);
                     self.add_note(note);
                 }
+                Selection::Mark(number) => {
+                    let mark = self.scene().marks[number].clone();
+                    let space = self.ivars().preview.borrow().space();
+                    // A little lower, so that it can be seen.
+                    let shape = mark.shape.dragged(None, [0.0, 0.0], [0.02, 0.05], &space);
+                    self.add_mark(Mark { shape, ..mark });
+                }
                 Selection::Zoom(_) | Selection::Sound(_) | Selection::Nothing => {
-                    self.say(t("Choose a clip or a text to duplicate."));
+                    self.say(t("Choose a clip, a text, an arrow, a picture or a mask to duplicate."));
                 }
             }
         }
@@ -462,6 +493,10 @@ define_class!(
             self.menu_item(&menu, t("Clip from This Mac…"), sel!(addVideo:), "folder");
             menu.addItem(&NSMenuItem::separatorItem(mtm));
             self.menu_item(&menu, t("Text"), sel!(addText:), "textformat");
+            self.menu_item(&menu, t("Arrow"), sel!(addArrow:), "arrow.up.right");
+            self.menu_item(&menu, t("Picture…"), sel!(addPicture:), "photo");
+            self.menu_item(&menu, t("Blur or Mask"), sel!(addMask:), "eye.slash");
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
             self.menu_item(&menu, t("Music or Sound…"), sel!(addSound:), "music.note");
             let at = NSPoint::new(0.0, button.bounds().size.height + 6.0);
             menu.popUpMenuPositioningItem_atLocation_inView(None, at, Some(button));
@@ -491,11 +526,10 @@ define_class!(
 
         #[unsafe(method(addText:))]
         fn add_text(&self, _: Option<&AnyObject>) {
-            let now = self.cuts().to_recording(self.time());
-            let end = self.cuts().source_of(now).1;
+            let (start, end) = self.moment(NEW_NOTE);
             self.add_note(Note {
-                start: now.min(end - 0.5),
-                end: end.min(now + NEW_NOTE),
+                start,
+                end,
                 text: t("Your text").into(),
                 place: [0.5, 0.2],
                 size: 2.0,
@@ -506,6 +540,47 @@ define_class!(
             if let Some(views) = self.ivars().views.get() {
                 views.window.makeFirstResponder(Some(&views.panels.note));
             }
+        }
+
+        #[unsafe(method(addArrow:))]
+        fn add_arrow(&self, _: Option<&AnyObject>) {
+            let space = self.ivars().preview.borrow().space();
+            let shape = Shape::Arrow {
+                from: space.to_recording([0.34, 0.68]),
+                to: space.to_recording([0.5, 0.5]),
+                width: 2.0,
+                color: [0.96, 0.30, 0.30],
+            };
+            let (start, end) = self.moment(NEW_NOTE);
+            self.add_mark(Mark { start, end, shape });
+        }
+
+        #[unsafe(method(addPicture:))]
+        fn add_picture(&self, _: Option<&AnyObject>) {
+            for file in self.choose_files(t("Choose pictures to put on the video.")) {
+                self.add_picture_file(file);
+            }
+        }
+
+        /// Hides something in all of the video that the red line is in. A secret may have been visible
+        /// before that line, and a mask that is too long does less harm than one that is too short.
+        #[unsafe(method(addMask:))]
+        fn add_mask(&self, _: Option<&AnyObject>) {
+            let space = self.ivars().preview.borrow().space();
+            let from = space.to_recording([0.35, 0.42]).map(|at| at.clamp(0.0, 0.9));
+            let to = space.to_recording([0.65, 0.58]);
+            let side = |i: usize| (to[i] - from[i]).clamp(0.02, 1.0 - from[i]);
+            let shape = Shape::Mask {
+                area: [from[0], from[1], side(0), side(1)],
+                cover: Cover::Blur,
+                strength: 0.4,
+                color: [0.0; 3],
+                roundness: 0.1,
+            };
+            let now = self.cuts().to_recording(self.time());
+            let (start, end) = self.cuts().source_of(now);
+            self.change(|scene| scene.marks.push(Mark { start, end, shape }));
+            self.select(Selection::Mark(self.scene().marks.len() - 1));
         }
 
         #[unsafe(method(changeNote:))]
@@ -542,6 +617,9 @@ define_class!(
                 }
                 Selection::Note(number) => self.change(|scene| {
                     scene.notes.remove(number);
+                }),
+                Selection::Mark(number) => self.change(|scene| {
+                    scene.marks.remove(number);
                 }),
                 Selection::Sound(number) => self.change(|scene| {
                     scene.sounds.remove(number);
@@ -899,6 +977,7 @@ impl Studio {
             Selection::Zoom(i) => i < scene.zooms.len(),
             Selection::Part(i) => i < scene.parts.len().max(1),
             Selection::Note(i) => i < scene.notes.len(),
+            Selection::Mark(i) => i < scene.marks.len(),
             Selection::Sound(i) => i < scene.sounds.len(),
         };
         if is_there {
@@ -1021,23 +1100,145 @@ impl Studio {
         self.go_to(visible);
     }
 
-    /// The text under the pointer on the video, and how far its middle is from there. It is also
-    /// selected.
-    pub fn grab_note(&self, point: NSPoint) -> Option<(usize, [f32; 2])> {
-        let at = self.on_video(point);
-        let number = self.ivars().preview.borrow().note_at(at)?;
-        let place = self.scene().notes[number].place;
-        self.select(Selection::Note(number));
-        Some((number, [place[0] - at[0], place[1] - at[1]]))
+    /// The time from the red line on, on the reel. It ends with the video that it is in.
+    fn moment(&self, length: f64) -> (f64, f64) {
+        let now = self.cuts().to_recording(self.time());
+        let end = self.cuts().source_of(now).1;
+        (now.min(end - 0.5), end.min(now + length))
     }
 
-    pub fn move_note(&self, number: usize, point: NSPoint, offset: [f32; 2]) {
+    fn add_mark(&self, mark: Mark) {
+        // At its very start it is still fading in, and could not be seen.
+        let visible = self.cuts().to_video(mark.start + 0.2);
+        self.change(|scene| scene.marks.push(mark));
+        self.select(Selection::Mark(self.scene().marks.len() - 1));
+        self.go_to(visible);
+    }
+
+    fn add_picture_file(&self, path: PathBuf) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let Some(ratio) = editor::samples::shape_of(&path) else {
+            return self.say(&fill(
+                t("{} is not a picture that can be opened."),
+                &[&name],
+            ));
+        };
+        let shape = Shape::Picture {
+            path,
+            place: [0.5, 0.5],
+            // A tall one is no higher than a wide one is wide.
+            size: 0.4 / ratio.max(1.0),
+            ratio,
+            opacity: 1.0,
+            roundness: 0.0,
+        };
+        let (start, end) = self.moment(NEW_NOTE);
+        self.add_mark(Mark { start, end, shape });
+    }
+
+    /// What is under the pointer on the video. It is also selected.
+    pub fn grab(&self, point: NSPoint) -> Option<Drag> {
         let at = self.on_video(point);
-        self.change(|scene| {
-            if let Some(note) = scene.notes.get_mut(number) {
-                note.place = [0, 1].map(|i| (at[i] + offset[i]).clamp(0.0, 1.0));
+        let now = self.cuts().to_recording(self.time());
+        let scene = self.scene();
+        let space = {
+            let mut preview = self.ivars().preview.borrow_mut();
+            // It would run away from the pointer.
+            preview.pause();
+            preview.space()
+        };
+        let mark = |number: usize, handle| Drag::Mark {
+            number,
+            before: scene.marks[number].shape.clone(),
+            handle,
+            from: at,
+            space,
+        };
+        // The handles are in front of everything.
+        if let Selection::Mark(number) = self.selection()
+            && scene.marks[number].is_shown(now)
+        {
+            let handles = scene.marks[number].shape.handles(&space);
+            let far = |handle: &[f32; 2]| {
+                let handle = self.on_stage(*handle);
+                (handle.x - point.x).hypot(handle.y - point.y)
+            };
+            let near = handles.iter().map(far).enumerate();
+            let near = near.min_by(|(_, a), (_, b)| a.total_cmp(b));
+            if let Some((handle, _)) = near.filter(|(_, far)| *far <= REACH) {
+                return Some(mark(number, Some(handle)));
+            }
+        }
+        let note = self.ivars().preview.borrow().note_at(at);
+        if let Some(number) = note {
+            let place = scene.notes[number].place;
+            self.select(Selection::Note(number));
+            return Some(Drag::Note(number, [place[0] - at[0], place[1] - at[1]]));
+        }
+        let Some(number) = mark_at(&scene.marks, now, at, &space) else {
+            if matches!(self.selection(), Selection::Note(_) | Selection::Mark(_)) {
+                self.select(Selection::Nothing);
+            }
+            return None;
+        };
+        self.select(Selection::Mark(number));
+        Some(mark(number, None))
+    }
+
+    pub fn drag(&self, drag: &Drag, point: NSPoint) {
+        // What is dragged stays where it can be reached.
+        let at = self.on_video(point).map(|at| at.clamp(0.0, 1.0));
+        self.change(|scene| match drag {
+            Drag::Note(number, offset) => {
+                if let Some(note) = scene.notes.get_mut(*number) {
+                    note.place = [0, 1].map(|i| (at[i] + offset[i]).clamp(0.0, 1.0));
+                }
+            }
+            Drag::Mark {
+                number,
+                before,
+                handle,
+                from,
+                space,
+            } => {
+                if let Some(mark) = scene.marks.get_mut(*number) {
+                    mark.shape = before.dragged(*handle, *from, at, space);
+                }
             }
         });
+    }
+
+    /// The handles of the selected arrow, picture or mask, while it can be seen.
+    fn show_handles(&self) {
+        let Some(views) = self.ivars().views.get() else {
+            return;
+        };
+        let mark = match self.selection() {
+            Selection::Mark(number) if !self.ivars().is_cropping.get() => {
+                self.ivars().scene.borrow().marks.get(number).cloned()
+            }
+            _ => None,
+        };
+        let now = self.cuts().to_recording(self.time());
+        let points: Vec<NSPoint> = match mark.as_ref().filter(|mark| mark.is_shown(now)) {
+            Some(mark) => {
+                let space = self.ivars().preview.borrow().space();
+                let handles = mark.shape.handles(&space).into_iter();
+                handles.map(|handle| self.on_stage(handle)).collect()
+            }
+            None => Vec::new(),
+        };
+        let corners = points.get(..4).unwrap_or_default();
+        views.stage.show_handles(corners, &points);
+    }
+
+    /// A part of the video, from 0 to 1, as a point of the stage.
+    fn on_stage(&self, [x, y]: [f32; 2]) -> NSPoint {
+        let video = self.ivars().preview.borrow().layer.frame();
+        NSPoint::new(
+            video.origin.x + f64::from(x) * video.size.width,
+            video.origin.y + f64::from(y) * video.size.height,
+        )
     }
 
     /// A point of the stage as a part of the video, from 0 to 1.
@@ -1289,6 +1490,11 @@ impl Studio {
             Selection::Part(_) => panels::CLIP_PAGE,
             Selection::Sound(_) => panels::SOUND_PAGE,
             Selection::Note(_) => panels::NOTE_PAGE,
+            Selection::Mark(i) => match scene.marks[i].shape {
+                Shape::Arrow { .. } => panels::ARROW_PAGE,
+                Shape::Picture { .. } => panels::PICTURE_PAGE,
+                Shape::Mask { .. } => panels::MASK_PAGE,
+            },
         };
         for (i, panel) in views.panels.pages.iter().enumerate() {
             // SAFETY: a plain property read.
@@ -1316,6 +1522,7 @@ impl Studio {
         views.crop_button.setTitle(&NSString::from_str(title));
 
         views.remove.setEnabled(selection != Selection::Nothing);
+        self.show_handles();
         let history = ivars.history.borrow();
         views.undo.setEnabled(!history.undo.is_empty());
         views.redo.setEnabled(!history.redo.is_empty());
@@ -1741,9 +1948,7 @@ impl Studio {
 
         let stage = Stage::new(mtm);
         color_view(&stage, &grey(0.03), 0.0);
-        if let Some(layer) = stage.layer() {
-            layer.addSublayer(&self.ivars().preview.borrow().layer);
-        }
+        stage.show_video(&self.ivars().preview.borrow().layer);
         let crop = Crop::new(mtm);
         crop.setWantsLayer(true);
         stage.addSubview(&crop);

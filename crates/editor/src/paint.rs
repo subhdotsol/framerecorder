@@ -11,7 +11,7 @@ use objc2_app_kit::*;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData, CGColorSpace,
-    CGContext, CGImageAlphaInfo, CGImageByteOrderInfo, CGLineJoin, kCGColorSpaceSRGB,
+    CGContext, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, CGLineJoin, kCGColorSpaceSRGB,
 };
 use objc2_foundation::{NSDictionary, NSNumber, NSString};
 use objc2_metal::*;
@@ -90,6 +90,19 @@ pub fn image(device: &Device, path: &Path, size: (usize, usize)) -> Option<Textu
     let levels = size.0.max(size.1).ilog2() as usize + 1;
     paint(device, size, levels, || {
         image.drawInRect(rect((width - w) / 2.0, (height - h) / 2.0, w, h));
+    })
+}
+
+/// The whole picture at `path`, at most `side` pixels wide and high.
+pub fn whole_image(device: &Device, path: &Path, side: usize) -> Option<Texture> {
+    let image = crate::samples::picture(path, side as i32)?;
+    let size = (CGImage::width(Some(&image)), CGImage::height(Some(&image)));
+    let levels = size.0.max(size.1).max(1).ilog2() as usize + 1;
+    paint(device, size, levels, || {
+        if let Some(drawing) = NSGraphicsContext::currentContext() {
+            let area = rect(0.0, 0.0, size.0 as f64, size.1 as f64);
+            CGContext::draw_image(Some(&drawing.CGContext()), area, Some(&image));
+        }
     })
 }
 

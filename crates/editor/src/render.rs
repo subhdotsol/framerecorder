@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::ptr::{self, NonNull};
 
 use objc2::rc::Retained;
@@ -12,10 +13,11 @@ use objc2_foundation::NSString;
 use objc2_metal::*;
 
 use crate::log::Log;
+use crate::marks::Space;
 use crate::motion::{Motion, View};
 use crate::paint::{self, CaptionSpace, Device, PointerImage, Texture};
 use crate::reel::Reel;
-use crate::scene::{Background, ClickEffect, Color, Note, Point, Scene};
+use crate::scene::{Background, ClickEffect, Color, Cover, Mark, Note, Point, Scene, Shape};
 
 pub type Reason = String;
 type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
@@ -37,6 +39,13 @@ const CLICK_SIZE: f32 = 60.0;
 const HALO: Color = [1.0, 0.85, 0.25];
 /// The longest line of a text, compared with the width of the canvas.
 const NOTE_WIDTH: f64 = 0.8;
+/// The longer side of the picture that masks are made from. More would show nothing else.
+const SOFT: f32 = 960.0;
+/// How far a mask mixes what is below it, in pixels of that picture: at least, and how much more
+/// at full strength. With less than this, usual text could be guessed.
+const MASK: (f32, f32) = (28.0, 62.0);
+/// The sides of the tip of an arrow, compared with its thickness and at most with its length.
+const TIP: (f32, f32) = (4.5, 0.5);
 /// Seconds in which a caption or a text appears.
 const FADE: f64 = 0.12;
 
@@ -131,6 +140,9 @@ pub struct Renderer {
     shadow: Pipeline,
     video: Pipeline,
     sprite: Pipeline,
+    mask_color: Pipeline,
+    mask_picture: Pipeline,
+    arrow: Pipeline,
     size: (u32, u32),
     scene: Scene,
     motion: Motion,
@@ -144,6 +156,12 @@ pub struct Renderer {
     caption: Option<(usize, Option<usize>, Texture, [f32; 2])>,
     /// Texts that were on screen, by their number.
     notes: HashMap<usize, (Note, Texture, [f32; 2])>,
+    /// Pictures on the video. Nothing for a file that cannot be opened.
+    images: HashMap<PathBuf, Option<Texture>>,
+    /// A small version of the recording, for masks.
+    soft: Option<Texture>,
+    /// Where the recording was in the last frame.
+    space: Space,
 }
 
 /// The pictures that belong to one moment of the video.
@@ -174,6 +192,9 @@ impl Renderer {
             shadow: pipeline("shadow")?,
             video: pipeline("video")?,
             sprite: pipeline("sprite")?,
+            mask_color: pipeline("mask_color")?,
+            mask_picture: pipeline("mask_picture")?,
+            arrow: pipeline("arrow")?,
             queue,
             size,
             motion,
@@ -183,6 +204,9 @@ impl Renderer {
             pointers: HashMap::new(),
             caption: None,
             notes: HashMap::new(),
+            images: HashMap::new(),
+            soft: None,
+            space: Space::default(),
             scene,
             device,
         })
@@ -198,6 +222,10 @@ impl Renderer {
 
     pub(crate) fn size(&self) -> (u32, u32) {
         self.size
+    }
+
+    pub(crate) fn space(&self) -> Space {
+        self.space
     }
 
     /// Uses the pointer of another reel. The movement follows with the next scene.
@@ -221,6 +249,15 @@ impl Renderer {
             self.pointers.clear();
         }
         self.caption = None;
+        if old.marks != scene.marks {
+            let is_used = |path: &PathBuf| {
+                let mut marks = scene.marks.iter();
+                marks.any(
+                    |mark| matches!(&mark.shape, Shape::Picture { path: own, .. } if own == path),
+                )
+            };
+            self.images.retain(|path, _| is_used(path));
+        }
         if old.background != scene.background || old.blur != scene.blur {
             self.backdrop = None;
         }
@@ -231,6 +268,7 @@ impl Renderer {
             self.size = size;
             self.caption = None;
             self.notes.clear();
+            self.images.clear();
             self.pointers.clear();
             self.backdrop = None;
         }
@@ -260,14 +298,7 @@ impl Renderer {
     ) -> Result<Drawing, Reason> {
         let commands = self.queue.commandBuffer().ok_or("Metal is out of memory")?;
         self.prepare(time, &commands)?;
-        let encoder = commands
-            .renderCommandEncoderWithDescriptor(&pass(target))
-            .ok_or("Metal is out of memory")?;
-
         let canvas = [self.size.0 as f32, self.size.1 as f32];
-        if let Some(backdrop) = &self.backdrop {
-            draw(&encoder, &self.sprite, &whole(canvas), &[backdrop]);
-        }
         let view = self.motion.view(time);
         let screen = self.planes(pictures.screen)?;
         let size = [pictures.size.0 as f32, pictures.size.1 as f32];
@@ -277,7 +308,22 @@ impl Renderer {
             [0.0, 0.0, 1.0, 1.0]
         };
         let area = self.screen_area(canvas, [size[0] * crop[2], size[1] * crop[3]], view);
+        self.space = Space {
+            canvas,
+            area,
+            crop,
+            zoom: view.scale,
+        };
+        self.soften(time, &commands, &screen, size)?;
+
+        let encoder = commands
+            .renderCommandEncoderWithDescriptor(&pass(target))
+            .ok_or("Metal is out of memory")?;
+        if let Some(backdrop) = &self.backdrop {
+            draw(&encoder, &self.sprite, &whole(canvas), &[backdrop]);
+        }
         self.draw_screen(&encoder, canvas, (area, crop), view, &screen);
+        self.draw_masks(&encoder, time);
         self.draw_pointer(&encoder, canvas, area, view, time);
         let facecam = pictures.facecam.filter(|_| self.scene.facecam.is_shown);
         let facecam = match facecam {
@@ -287,6 +333,7 @@ impl Renderer {
         if let Some((planes, size)) = &facecam {
             self.draw_facecam(&encoder, canvas, view, planes, *size);
         }
+        self.draw_marks(&encoder, time);
         self.draw_notes(&encoder, canvas, time);
         self.draw_caption(&encoder, canvas, time);
         encoder.endEncoding();
@@ -329,6 +376,63 @@ impl Renderer {
         }
         self.prepare_caption(time);
         self.prepare_notes(time);
+        self.prepare_images(time, commands);
+        Ok(())
+    }
+
+    fn marks_at(&self, time: f64) -> impl Iterator<Item = &Mark> {
+        let marks = self.scene.marks.iter();
+        marks.filter(move |mark| mark.is_shown(time))
+    }
+
+    fn prepare_images(&mut self, time: f64, commands: &ProtocolObject<dyn MTLCommandBuffer>) {
+        let mut made = Vec::new();
+        for mark in self.marks_at(time) {
+            if let Shape::Picture { path, .. } = &mark.shape
+                && !self.images.contains_key(path)
+            {
+                let side = self.size.0.max(self.size.1) as usize;
+                let image = paint::whole_image(&self.device, path, side);
+                if let Some(image) = &image {
+                    make_smaller_versions(commands, image);
+                }
+                made.push((path.clone(), image));
+            }
+        }
+        self.images.extend(made);
+    }
+
+    /// Makes a small version of the whole recording if a mask is made from it.
+    fn soften(
+        &mut self,
+        time: f64,
+        commands: &ProtocolObject<dyn MTLCommandBuffer>,
+        planes: &Planes,
+        recorded: [f32; 2],
+    ) -> Result<(), Reason> {
+        let needs = |mark: &Mark| matches!(&mark.shape, Shape::Mask { cover, .. } if *cover != Cover::Color);
+        if !self.marks_at(time).any(needs) {
+            return Ok(());
+        }
+        let scale = SOFT / recorded[0].max(recorded[1]);
+        let size = recorded.map(|side| (side * scale).round().max(1.0));
+        let pixels = (size[0] as usize, size[1] as usize);
+        let fits = |soft: &Texture| (soft.width(), soft.height()) == pixels;
+        let soft = match self.soft.take().filter(fits) {
+            Some(soft) => soft,
+            None => {
+                let levels = pixels.0.max(pixels.1).ilog2() as usize + 1;
+                new_texture(&self.device, pixels, levels, MTLStorageMode::Private)?
+            }
+        };
+        let quad = Quad {
+            kind: planes.matrix,
+            ..whole(size)
+        };
+        let textures = planes.textures();
+        draw_into(commands, &soft, &self.video, &quad, &textures.each_ref())?;
+        make_smaller_versions(commands, &soft);
+        self.soft = Some(soft);
         Ok(())
     }
 
@@ -542,7 +646,7 @@ impl Renderer {
             area,
             source,
             canvas,
-            radius: self.scene.corner_radius.clamp(0.0, 0.5) * area[2].min(area[3]),
+            radius: self.screen_radius(area),
             opacity: 1.0,
             kind: planes.matrix,
             grow: 1.0,
@@ -699,6 +803,126 @@ impl Renderer {
             0.5,
         );
         draw(encoder, &self.video, &quad, &planes.textures().each_ref());
+    }
+
+    fn screen_radius(&self, area: [f32; 4]) -> f32 {
+        self.scene.corner_radius.clamp(0.0, 0.5) * area[2].min(area[3])
+    }
+
+    /// Masks come and go at once. While one fades, what it hides could be seen.
+    fn draw_masks(&self, encoder: &Encoder, time: f64) {
+        let space = &self.space;
+        for mark in self.marks_at(time) {
+            let Shape::Mask {
+                area,
+                cover,
+                strength,
+                color,
+                roundness,
+            } = &mark.shape
+            else {
+                continue;
+            };
+            let from = space.pixels([area[0], area[1]]);
+            let to = space.pixels([area[0] + area[2], area[1] + area[3]]);
+            let size = [to[0] - from[0], to[1] - from[1]];
+            let [r, g, b] = *color;
+            let quad = Quad {
+                area: [from[0], from[1], size[0], size[1]],
+                source: *area,
+                color: [r, g, b, 1.0],
+                second: space.area,
+                third: [self.screen_radius(space.area), 0.0, 0.0, 0.0],
+                canvas: space.canvas,
+                radius: roundness.clamp(0.0, 1.0) * size[0].min(size[1]) / 2.0,
+                grow: 1.0,
+                kind: if *cover == Cover::Pixels { 1.0 } else { 0.0 },
+                softness: MASK.0 + MASK.1 * strength.clamp(0.0, 1.0),
+                ..Quad::default()
+            };
+            match (cover, &self.soft) {
+                (Cover::Blur | Cover::Pixels, Some(soft)) => {
+                    draw(encoder, &self.mask_picture, &quad, &[soft]);
+                }
+                _ => draw(encoder, &self.mask_color, &quad, &[]),
+            }
+        }
+    }
+
+    /// Arrows, and pictures in front of them.
+    fn draw_marks(&self, encoder: &Encoder, time: f64) {
+        let space = &self.space;
+        let fade = |mark: &Mark| {
+            let edge = (time - mark.start).min(mark.end - time);
+            (edge / FADE).clamp(0.0, 1.0) as f32
+        };
+        for mark in self.marks_at(time) {
+            let Shape::Arrow {
+                from,
+                to,
+                width,
+                color,
+            } = &mark.shape
+            else {
+                continue;
+            };
+            let (from, to) = (space.pixels(*from), space.pixels(*to));
+            let size = [(to[0] - from[0]).abs(), (to[1] - from[1]).abs()];
+            let length = size[0].hypot(size[1]);
+            // Without a length, it has no direction either.
+            if length < 1.0 {
+                continue;
+            }
+            let stroke = space.stroke(*width).max(1.0);
+            let tip = (stroke * TIP.0).min(length * TIP.1);
+            let [r, g, b] = *color;
+            let quad = Quad {
+                area: [
+                    from[0].min(to[0]),
+                    from[1].min(to[1]),
+                    size[0].max(1.0),
+                    size[1].max(1.0),
+                ],
+                source: [from[0], from[1], to[0], to[1]],
+                color: [r, g, b, 1.0],
+                canvas: space.canvas,
+                radius: stroke / 2.0,
+                opacity: fade(mark),
+                grow: tip + 2.0 * stroke + 3.0,
+                softness: tip,
+                ..Quad::default()
+            };
+            draw(encoder, &self.arrow, &quad, &[]);
+        }
+        for mark in self.marks_at(time) {
+            let Shape::Picture {
+                path,
+                place,
+                size,
+                ratio,
+                opacity,
+                roundness,
+            } = &mark.shape
+            else {
+                continue;
+            };
+            let Some(Some(image)) = self.images.get(path) else {
+                continue;
+            };
+            let [w, h] = space.picture(*size, *ratio);
+            let quad = Quad {
+                area: [
+                    space.canvas[0] * place[0] - w / 2.0,
+                    space.canvas[1] * place[1] - h / 2.0,
+                    w,
+                    h,
+                ],
+                opacity: fade(mark) * opacity.clamp(0.0, 1.0),
+                radius: roundness.clamp(0.0, 1.0) * w.min(h) / 2.0,
+                ..whole(space.canvas)
+            };
+            draw(encoder, &self.sprite, &quad, &[image]);
+        }
     }
 
     fn draw_notes(&self, encoder: &Encoder, canvas: [f32; 2], time: f64) {

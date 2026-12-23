@@ -19,6 +19,7 @@ use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 
 use crate::cuts::{Cuts, Part};
 use crate::export::picture_size_of;
+use crate::marks::Space;
 use crate::mix;
 use crate::reel::Reel;
 use crate::render::{self, Drawing, Pictures, Renderer, Side};
@@ -374,6 +375,11 @@ impl Preview {
     pub fn note_at(&self, point: Point) -> Option<usize> {
         let now = self.cuts.to_recording(self.time());
         self.renderer.note_at(now, point)
+    }
+
+    /// Where the recording is in the picture on screen.
+    pub fn space(&self) -> Space {
+        self.renderer.space()
     }
 
     pub fn reel(&self) -> &Reel {
