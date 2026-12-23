@@ -20,7 +20,8 @@ When you stop, the editor opens with your recording in it.
 - Zooms to your clicks by itself. You can move, stretch, add or remove every zoom.
 - The pointer is drawn separately, so you can make it bigger, smoother, change its style or hide it after recording.
 - Split, trim, reorder and repeat clips. Speed them up to 16×, or slow them down, without the voice changing pitch.
-- Add other videos, music and text. Drag the text to where you want it.
+- Add other videos, music, text, arrows and pictures. Drag them to where you want them.
+- Hide passwords and other private things with a blur, large pixels or a solid color. Masks and arrows stay on their spot while the video zooms.
 - Wallpapers, gradients or your own picture behind the video, with padding, blur, shadow and round corners.
 - Move, resize and reshape the camera picture, or turn it off.
 - Captions from what you say, in ten styles, or as an SRT file. macOS does this on your Mac.
@@ -47,11 +48,11 @@ Measured on an M2 Pro with 16 GB of memory:
 | | |
 |---|---|
 | Download | 2.3 MB |
-| App on disk | 3.8 MB |
+| App on disk | 4 MB |
 | Start, until the controls are on screen | 0.3 to 0.6 seconds |
 | Opening a recording in the editor | about 1 second |
 | Memory with the library open | 27 to 35 MB |
-| Memory with the editor open and paused | about 50 MB |
+| Memory with the editor open and paused | 35 to 90 MB |
 | Memory while recording 1080p | about 75 MB |
 | Memory while recording 4K | about 250 MB |
 | Exporting 11 seconds of Full HD video | about 3.5 seconds |
@@ -88,7 +89,7 @@ Want your own wallpapers? The settings have a button that opens the folder for t
 
 ## Not there yet
 
-- Arrows, and blurring parts of the video. Text is the only thing you can draw on it so far.
+- Masks that follow something that scrolls or moves. They stay in one place of the recording.
 - A signed app you can just download.
 - Windows and Linux. The app is built on Apple's own frameworks, so there are no plans for that.
 
