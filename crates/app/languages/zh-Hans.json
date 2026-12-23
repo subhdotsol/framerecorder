@@ -26,6 +26,7 @@
   "Arrow": "箭头",
   "Auto": "自动",
   "Back to the Standard Look": "恢复标准外观",
+  "Back to the library": "返回资料库",
   "Background blur": "背景模糊",
   "Behavior": "行为",
   "Blur": "模糊",
@@ -303,7 +304,6 @@
   "The app was closed during this recording.": "此次录制期间 App 被关闭。",
   "The app was closed right after a recording started. Nothing of it could be saved.": "录制刚开始 App 就被关闭，未能存储任何内容。",
   "The camera sent no pictures.": "摄像头未传送任何画面。",
-  "The editor could not be opened: {}.": "无法打开编辑器：{}。",
   "The export is not finished": "导出尚未完成",
   "The export was stopped.": "导出已停止。",
   "The mask stays on its place in the recording while the video zooms. It does not follow what scrolls or moves. For passwords and other secrets, a color is safest.": "视频缩放时，遮罩会留在录制内容中的原位。它不会跟随滚动或移动的内容。对于密码和其他机密信息，使用颜色最安全。",
@@ -346,6 +346,7 @@
   "Whole Picture": "整个画面",
   "Wide": "横向",
   "Windows": "窗口",
+  "Windows on Other Desktops": "其他桌面上的窗口",
   "Your own wallpapers": "你自己的墙纸",
   "Your recordings": "你的录制内容",
   "Your text": "你的文本",
@@ -355,7 +356,6 @@
   "Zoom to clicks in new recordings": "在新录制中放大点按位置",
   "a name cannot be empty or start with a dot": "名称不能为空或以点开头",
   "a name cannot contain / or :": "名称不能包含 / 或 :",
-  "close its editor first": "请先关闭其编辑器",
   "could not move the recording to the Trash: {}": "无法将录制内容移到废纸篓：{}",
   "macOS": "macOS",
   "macOS applies the permission after the app starts again": "重新启动 App 后，macOS 才会应用此权限",
@@ -381,6 +381,5 @@
   "{} is not a video that can be played.": "{} 不是可播放的视频。",
   "{} recordings": "{} 个录制内容",
   "{} × {} pixels": "{} × {} 像素",
-  "{}.": "{}。",
-  "“{}” is open in the editor": "“{}”已在编辑器中打开"
+  "{}.": "{}。"
 }

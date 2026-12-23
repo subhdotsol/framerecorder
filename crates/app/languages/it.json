@@ -26,6 +26,7 @@
   "Arrow": "Freccia",
   "Auto": "Auto",
   "Back to the Standard Look": "Torna all’aspetto standard",
+  "Back to the library": "Torna alla libreria",
   "Background blur": "Sfocatura sfondo",
   "Behavior": "Comportamento",
   "Blur": "Sfocatura",
@@ -303,7 +304,6 @@
   "The app was closed during this recording.": "L’app è stata chiusa durante questa registrazione.",
   "The app was closed right after a recording started. Nothing of it could be saved.": "L’app è stata chiusa subito dopo l’avvio di una registrazione. Non è stato possibile salvare nulla.",
   "The camera sent no pictures.": "La fotocamera non ha inviato immagini.",
-  "The editor could not be opened: {}.": "Impossibile aprire l’editor: {}.",
   "The export is not finished": "L’esportazione non è terminata",
   "The export was stopped.": "L’esportazione è stata interrotta.",
   "The mask stays on its place in the recording while the video zooms. It does not follow what scrolls or moves. For passwords and other secrets, a color is safest.": "La maschera resta al suo posto nella registrazione durante gli zoom. Non segue ciò che scorre o si muove. Per password e altri segreti, un colore è la scelta più sicura.",
@@ -346,6 +346,7 @@
   "Whole Picture": "Immagine intera",
   "Wide": "Orizzontale",
   "Windows": "Finestre",
+  "Windows on Other Desktops": "Finestre su altre scrivanie",
   "Your own wallpapers": "I tuoi sfondi",
   "Your recordings": "Le tue registrazioni",
   "Your text": "Il tuo testo",
@@ -355,7 +356,6 @@
   "Zoom to clicks in new recordings": "Zoom sui clic nelle nuove registrazioni",
   "a name cannot be empty or start with a dot": "un nome non può essere vuoto o iniziare con un punto",
   "a name cannot contain / or :": "un nome non può contenere / o :",
-  "close its editor first": "chiudi prima il suo editor",
   "could not move the recording to the Trash: {}": "impossibile spostare la registrazione nel Cestino: {}",
   "macOS": "macOS",
   "macOS applies the permission after the app starts again": "macOS applica il permesso dopo il riavvio dell’app",
@@ -381,6 +381,5 @@
   "{} is not a video that can be played.": "{} non è un video riproducibile.",
   "{} recordings": "{} registrazioni",
   "{} × {} pixels": "{} × {} pixel",
-  "{}.": "{}.",
-  "“{}” is open in the editor": "“{}” è aperta nell’editor"
+  "{}.": "{}."
 }

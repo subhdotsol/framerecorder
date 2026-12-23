@@ -26,6 +26,7 @@
   "Arrow": "화살표",
   "Auto": "자동",
   "Back to the Standard Look": "기본 스타일로 복원",
+  "Back to the library": "보관함으로 돌아가기",
   "Background blur": "배경 흐리기",
   "Behavior": "동작 방식",
   "Blur": "흐림",
@@ -303,7 +304,6 @@
   "The app was closed during this recording.": "이 녹화 중에 앱이 종료되었어요.",
   "The app was closed right after a recording started. Nothing of it could be saved.": "녹화가 시작된 직후 앱이 종료되어 아무것도 저장할 수 없었어요.",
   "The camera sent no pictures.": "카메라에서 영상을 받지 못했어요.",
-  "The editor could not be opened: {}.": "편집기를 열 수 없음: {}.",
   "The export is not finished": "내보내기가 끝나지 않았어요",
   "The export was stopped.": "내보내기가 중단되었어요.",
   "The mask stays on its place in the recording while the video zooms. It does not follow what scrolls or moves. For passwords and other secrets, a color is safest.": "비디오가 확대되어도 마스크는 녹화의 같은 위치에 있습니다. 스크롤되거나 움직이는 내용은 따라가지 않습니다. 암호와 같은 비밀 정보에는 색상이 가장 안전합니다.",
@@ -346,6 +346,7 @@
   "Whole Picture": "전체 화면",
   "Wide": "가로형",
   "Windows": "윈도우",
+  "Windows on Other Desktops": "다른 데스크탑의 윈도우",
   "Your own wallpapers": "나의 배경화면",
   "Your recordings": "나의 녹화 항목",
   "Your text": "텍스트 입력",
@@ -355,7 +356,6 @@
   "Zoom to clicks in new recordings": "새 녹화에서 클릭한 곳 확대",
   "a name cannot be empty or start with a dot": "이름은 비어 있거나 마침표로 시작할 수 없음",
   "a name cannot contain / or :": "이름에 / 또는 :을 사용할 수 없음",
-  "close its editor first": "먼저 편집기를 닫으세요",
   "could not move the recording to the Trash: {}": "녹화 파일을 휴지통으로 이동할 수 없음: {}",
   "macOS": "macOS",
   "macOS applies the permission after the app starts again": "앱을 다시 시작하면 macOS에서 권한이 적용됨",
@@ -381,6 +381,5 @@
   "{} is not a video that can be played.": "{}은(는) 재생할 수 있는 비디오가 아니에요.",
   "{} recordings": "녹화 항목 {}개",
   "{} × {} pixels": "{} × {} 픽셀",
-  "{}.": "{}.",
-  "“{}” is open in the editor": "‘{}’이(가) 편집기에 열려 있음"
+  "{}.": "{}."
 }

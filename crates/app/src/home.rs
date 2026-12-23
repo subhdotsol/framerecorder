@@ -31,10 +31,12 @@ use crate::library::{self, Entry};
 use crate::panel::{clock, symbol};
 use crate::rail::Rail;
 use crate::settings::Settings;
+use crate::studio::Studio;
 pub use crate::theme::{accent, color_view, grey};
 use crate::theme::{color_edge, white};
 
-const SIZE: NSSize = NSSize::new(1080.0, 680.0);
+/// Also has room for the editor.
+const SIZE: NSSize = NSSize::new(1240.0, 780.0);
 const MIN_SIZE: NSSize = NSSize::new(760.0, 460.0);
 const SIDEBAR: f64 = 190.0;
 const MARGIN: f64 = 14.0;
@@ -121,7 +123,7 @@ pub fn pin(view: &NSView, parent: &NSView, [top, left, bottom, right]: [f64; 4])
 }
 
 /// A window without a title bar.
-pub fn plain_window(
+fn plain_window(
     title: &str,
     content: &NSView,
     size: NSSize,
@@ -316,12 +318,16 @@ pub struct Ivars {
     queue: DispatchRetained<DispatchQueue>,
     settings: Retained<Settings>,
     is_in_settings: Cell<bool>,
+    /// How far the recordings are scrolled, while the editor is shown instead of them.
+    scrolled: Cell<Option<NSPoint>>,
     /// Built again for another language.
     views: RefCell<Option<Rc<Views>>>,
 }
 
 struct Views {
     window: Retained<NSWindow>,
+    /// Everything in the window, while it does not show the editor.
+    whole: Retained<NSView>,
     rail: Retained<Rail>,
     /// Holds the recordings or the settings.
     content: Retained<NSView>,
@@ -366,12 +372,7 @@ define_class!(
 
         #[unsafe(method(windowWillClose:))]
         fn will_close(&self, _: &NSNotification) {
-            self.ivars().pictures.borrow_mut().clear();
-            self.ivars().shown.borrow_mut().clear();
-            self.ivars().settings.close();
-            if let Some(views) = self.views() {
-                views.grid.reloadData();
-            }
+            self.clear();
             crate::app::on_main(|app| app.windows_changed());
         }
     }
@@ -446,7 +447,7 @@ define_class!(
 
         #[unsafe(method(openCard:))]
         fn open_card(&self, _: Option<&AnyObject>) {
-            for entry in self.selected() {
+            if let Some(entry) = self.selected().into_iter().next() {
                 crate::app::on_main(move |app| app.edit(&entry.video));
             }
         }
@@ -467,9 +468,7 @@ define_class!(
 
         #[unsafe(method(renameRecording:))]
         fn rename(&self, _: Option<&AnyObject>) {
-            if let Some(entry) = self.selected().into_iter().next()
-                && !self.is_edited(std::slice::from_ref(&entry))
-            {
+            if let Some(entry) = self.selected().into_iter().next() {
                 self.ask_name(&entry);
             }
         }
@@ -531,6 +530,17 @@ pub fn fade(view: &NSView) {
     }
 }
 
+/// The same for everything in `window`.
+fn fade_window(window: &NSWindow) {
+    // SAFETY: a plain property read. The window keeps the frame around its content.
+    let frame = window
+        .contentView()
+        .and_then(|content| unsafe { content.superview() });
+    if let Some(frame) = frame {
+        fade(&frame);
+    }
+}
+
 pub fn megabytes(bytes: u64) -> String {
     match bytes {
         ..1_000_000_000 => format!("{:.1} MB", bytes as f64 / 1e6),
@@ -554,6 +564,7 @@ impl Home {
             queue: DispatchQueue::new("Frame Recorder thumbnails", DispatchQueueAttr::SERIAL),
             settings: Settings::new(mtm),
             is_in_settings: Cell::default(),
+            scrolled: Cell::default(),
             views: RefCell::default(),
         });
         // SAFETY: `init` of NSObject.
@@ -604,7 +615,67 @@ impl Home {
     pub fn bring_to_front(&self) {
         if let Some(views) = self.views() {
             views.window.makeKeyAndOrderFront(None);
-            NSApplication::sharedApplication(self.mtm()).activate();
+            // The user may just have stopped a recording of another app, which is still in front.
+            // macOS would leave it there if it is only asked politely.
+            views.window.orderFrontRegardless();
+            #[expect(
+                deprecated,
+                reason = "the replacement leaves the app that is in front there"
+            )]
+            NSApplication::sharedApplication(self.mtm()).activateIgnoringOtherApps(true);
+        }
+    }
+
+    /// Shows the editor in the window, in place of the library.
+    pub fn show_editor(&self, studio: &Studio) {
+        let views = self.views().unwrap_or_else(|| self.build(None));
+        if self.is_visible() {
+            let scrolled = views.grid.visibleRect().origin;
+            self.ivars().scrolled.set(Some(scrolled));
+            fade_window(&views.window);
+        }
+        self.clear();
+        self.ivars().is_in_settings.set(false);
+        studio.launch(&views.window);
+    }
+
+    /// Puts the library back into the window.
+    pub fn hide_editor(&self) {
+        let Some(views) = self.views() else {
+            return;
+        };
+        if self.is_visible() {
+            fade_window(&views.window);
+        }
+        views
+            .window
+            .setDelegate(Some(ProtocolObject::from_ref(self)));
+        views.window.setContentView(Some(&views.whole));
+        views.window.setContentMinSize(MIN_SIZE);
+        self.show_page(&views);
+        self.refresh();
+        if let Some(scrolled) = self.ivars().scrolled.take() {
+            // The cards only have their places after a layout.
+            views.window.layoutIfNeeded();
+            views.grid.scrollPoint(scrolled);
+        }
+    }
+
+    /// Whether the window shows the library or the settings, and not the editor.
+    fn is_shown(&self) -> bool {
+        self.views().is_some_and(|views| {
+            let content = views.window.contentView();
+            views.window.isVisible() && content.is_some_and(|content| content == views.whole)
+        })
+    }
+
+    /// Forgets everything that can be read again. The pictures take the most memory.
+    fn clear(&self) {
+        self.ivars().pictures.borrow_mut().clear();
+        self.ivars().shown.borrow_mut().clear();
+        self.ivars().settings.close();
+        if let Some(views) = self.views() {
+            views.grid.reloadData();
         }
     }
 
@@ -655,9 +726,9 @@ impl Home {
         }
     }
 
-    /// Shows a change on disk, if the window is open.
+    /// Shows a change on disk, if the library is open.
     pub fn refresh(&self) {
-        if self.is_visible() {
+        if self.is_shown() {
             self.reload();
         }
     }
@@ -850,19 +921,8 @@ impl Home {
         shown.get(path.item() as usize).cloned()
     }
 
-    /// Whether an editor has one of these open. It would save its changes under the old name.
-    fn is_edited(&self, entries: &[Entry]) -> bool {
-        let is_open = |entry: &Entry| crate::app::with(|app| app.is_editing(&entry.video));
-        let edited = entries.iter().find(|entry| is_open(entry) == Some(true));
-        if let Some(entry) = edited {
-            let title = fill(t("“{}” is open in the editor"), &[&entry.name]);
-            self.alert(&title, t("close its editor first"));
-        }
-        edited.is_some()
-    }
-
     fn ask_trash(&self, entries: &[Entry]) {
-        if entries.is_empty() || self.is_edited(entries) {
+        if entries.is_empty() {
             return;
         }
         let alert = NSAlert::new(self.mtm());
@@ -1228,6 +1288,7 @@ impl Home {
         };
         let views = Rc::new(Views {
             window,
+            whole,
             rail,
             content,
             recordings,

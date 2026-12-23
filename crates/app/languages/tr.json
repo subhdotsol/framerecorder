@@ -26,6 +26,7 @@
   "Arrow": "Ok",
   "Auto": "Otomatik",
   "Back to the Standard Look": "Standart Görünüme Dön",
+  "Back to the library": "Arşive dön",
   "Background blur": "Arka plan bulanıklığı",
   "Behavior": "Davranış",
   "Blur": "Bulanıklık",
@@ -303,7 +304,6 @@
   "The app was closed during this recording.": "Bu kayıt sırasında uygulama kapandı.",
   "The app was closed right after a recording started. Nothing of it could be saved.": "Uygulama, kayıt başladıktan hemen sonra kapandı. Kaydın hiçbir bölümü kaydedilemedi.",
   "The camera sent no pictures.": "Kameradan görüntü gelmedi.",
-  "The editor could not be opened: {}.": "Düzenleyici açılamadı: {}.",
   "The export is not finished": "Dışa aktarma bitmedi",
   "The export was stopped.": "Dışa aktarma durduruldu.",
   "The mask stays on its place in the recording while the video zooms. It does not follow what scrolls or moves. For passwords and other secrets, a color is safest.": "Video yakınlaşırken maske kayıttaki yerinde kalır. Kayan veya hareket eden şeyleri izlemez. Parolalar ve diğer gizli bilgiler için en güvenlisi bir renktir.",
@@ -346,6 +346,7 @@
   "Whole Picture": "Tüm Görüntü",
   "Wide": "Yatay",
   "Windows": "Pencereler",
+  "Windows on Other Desktops": "Diğer masaüstlerindeki pencereler",
   "Your own wallpapers": "Kendi duvar kağıtlarınız",
   "Your recordings": "Kayıtlarınız",
   "Your text": "Metniniz",
@@ -355,7 +356,6 @@
   "Zoom to clicks in new recordings": "Yeni kayıtlarda tıklamalara yakınlaştır",
   "a name cannot be empty or start with a dot": "ad boş olamaz veya noktayla başlayamaz",
   "a name cannot contain / or :": "ad / veya : içeremez",
-  "close its editor first": "önce düzenleyicisini kapatın",
   "could not move the recording to the Trash: {}": "kayıt Çöp Sepeti’ne taşınamadı: {}",
   "macOS": "macOS",
   "macOS applies the permission after the app starts again": "macOS, izni uygulama yeniden açıldıktan sonra uygular",
@@ -381,6 +381,5 @@
   "{} is not a video that can be played.": "{} oynatılabilen bir video değil.",
   "{} recordings": "{} kayıt",
   "{} × {} pixels": "{} × {} piksel",
-  "{}.": "{}.",
-  "“{}” is open in the editor": "“{}” düzenleyicide açık"
+  "{}.": "{}."
 }

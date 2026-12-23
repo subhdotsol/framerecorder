@@ -26,6 +26,7 @@
   "Arrow": "矢印",
   "Auto": "自動",
   "Back to the Standard Look": "標準の外観に戻す",
+  "Back to the library": "ライブラリに戻る",
   "Background blur": "背景のぼかし",
   "Behavior": "動作",
   "Blur": "ぼかし",
@@ -303,7 +304,6 @@
   "The app was closed during this recording.": "この収録中にアプリが終了しました。",
   "The app was closed right after a recording started. Nothing of it could be saved.": "収録の開始直後にアプリが終了したため、何も保存できませんでした。",
   "The camera sent no pictures.": "カメラから映像が届きませんでした。",
-  "The editor could not be opened: {}.": "エディタを開けませんでした: {}。",
   "The export is not finished": "書き出しが完了していません",
   "The export was stopped.": "書き出しを停止しました。",
   "The mask stays on its place in the recording while the video zooms. It does not follow what scrolls or moves. For passwords and other secrets, a color is safest.": "ビデオがズームしても、マスクは収録内の同じ場所にとどまります。スクロールや移動するものには追従しません。パスワードなどの秘密情報には、カラーが最も安全です。",
@@ -346,6 +346,7 @@
   "Whole Picture": "画面全体",
   "Wide": "横長",
   "Windows": "ウインドウ",
+  "Windows on Other Desktops": "ほかのデスクトップのウインドウ",
   "Your own wallpapers": "自分の壁紙",
   "Your recordings": "収録一覧",
   "Your text": "テキストを入力",
@@ -355,7 +356,6 @@
   "Zoom to clicks in new recordings": "新規収録でクリック位置にズーム",
   "a name cannot be empty or start with a dot": "名前を空にしたり、ドットで始めたりすることはできません",
   "a name cannot contain / or :": "名前に/や:を含めることはできません",
-  "close its editor first": "先にエディタを閉じてください",
   "could not move the recording to the Trash: {}": "収録をゴミ箱に入れられませんでした: {}",
   "macOS": "macOS",
   "macOS applies the permission after the app starts again": "アクセス権はアプリの再起動後にmacOSで適用されます",
@@ -381,6 +381,5 @@
   "{} is not a video that can be played.": "{}は再生できるビデオではありません。",
   "{} recordings": "{}件の収録",
   "{} × {} pixels": "{} × {}ピクセル",
-  "{}.": "{}。",
-  "“{}” is open in the editor": "“{}”はエディタで開いています"
+  "{}.": "{}。"
 }

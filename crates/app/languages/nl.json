@@ -26,6 +26,7 @@
   "Arrow": "Pijl",
   "Auto": "Auto",
   "Back to the Standard Look": "Terug naar de standaardstijl",
+  "Back to the library": "Terug naar de bibliotheek",
   "Background blur": "Achtergrond vervagen",
   "Behavior": "Gedrag",
   "Blur": "Vervagen",
@@ -303,7 +304,6 @@
   "The app was closed during this recording.": "De app is tijdens deze opname gesloten.",
   "The app was closed right after a recording started. Nothing of it could be saved.": "De app is gesloten vlak nadat een opname was gestart. Er kon niets van worden bewaard.",
   "The camera sent no pictures.": "De camera heeft geen beelden doorgegeven.",
-  "The editor could not be opened: {}.": "De editor kan niet worden geopend: {}.",
   "The export is not finished": "De export is nog niet klaar",
   "The export was stopped.": "De export is gestopt.",
   "The mask stays on its place in the recording while the video zooms. It does not follow what scrolls or moves. For passwords and other secrets, a color is safest.": "Het masker blijft op zijn plek in de opname terwijl de video zoomt. Het volgt niets dat scrolt of beweegt. Voor wachtwoorden en andere geheimen is een kleur het veiligst.",
@@ -346,6 +346,7 @@
   "Whole Picture": "Hele beeld",
   "Wide": "Breed",
   "Windows": "Vensters",
+  "Windows on Other Desktops": "Vensters op andere bureaubladen",
   "Your own wallpapers": "Je eigen achtergronden",
   "Your recordings": "Je opnamen",
   "Your text": "Je tekst",
@@ -355,7 +356,6 @@
   "Zoom to clicks in new recordings": "Zoom in op klikken in nieuwe opnamen",
   "a name cannot be empty or start with a dot": "een naam mag niet leeg zijn of met een punt beginnen",
   "a name cannot contain / or :": "een naam mag geen / of : bevatten",
-  "close its editor first": "sluit eerst de editor ervan",
   "could not move the recording to the Trash: {}": "de opname kan niet naar de prullenmand worden verplaatst: {}",
   "macOS": "macOS",
   "macOS applies the permission after the app starts again": "macOS past de toestemming toe nadat de app opnieuw is gestart",
@@ -381,6 +381,5 @@
   "{} is not a video that can be played.": "{} is geen video die kan worden afgespeeld.",
   "{} recordings": "{} opnamen",
   "{} × {} pixels": "{} × {} pixels",
-  "{}.": "{}.",
-  "“{}” is open in the editor": "‘{}’ is geopend in de editor"
+  "{}.": "{}."
 }

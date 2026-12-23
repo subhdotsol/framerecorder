@@ -114,30 +114,83 @@ pub struct Window {
     pub app: String,
     pub process_id: u32,
     pub title: String,
+    /// Not so while it is minimized, or on a desktop that is not shown, like that of a full screen
+    /// app.
+    pub is_on_screen: bool,
 }
 
-/// Lists the normal windows on screen, front to back. Fails without screen recording permission.
-pub fn windows() -> Result<Vec<Window>, Error> {
+/// The shorter side of the smallest window that is listed, in points.
+const SMALLEST_WINDOW: f64 = 50.0;
+
+/// What tells the windows that a user knows from the helpers of an app.
+struct Traits {
+    process_id: u32,
+    shorter_side: f64,
+    has_title: bool,
+    is_on_screen: bool,
+}
+
+impl Traits {
+    /// `all` are the windows of all apps. Most of them were never meant to be seen.
+    fn is_listed(&self, all: &[Self]) -> bool {
+        // An app without any titles may still have a window that the user can see.
+        let has_titles = |id| all.iter().any(|w| w.process_id == id && w.has_title);
+        self.shorter_side >= SMALLEST_WINDOW
+            && (self.has_title || self.is_on_screen && !has_titles(self.process_id))
+    }
+}
+
+/// All windows in the layer of normal ones. Other layers hold menus, the Dock and overlays.
+fn all_windows() -> Result<Vec<Window>, Error> {
     let content = SCShareableContent::create()
-        .with_on_screen_windows_only(true)
+        .with_on_screen_windows_only(false)
         .with_exclude_desktop_windows(true)
         .get()?;
-    Ok(content
-        .windows()
-        .into_iter()
-        // Other layers hold menus, the Dock and overlays.
-        .filter(|source| source.window_layer() == 0)
-        .filter_map(|source| {
-            let app = source.owning_application()?;
-            Some(Window {
-                id: source.window_id(),
-                app: app.application_name(),
-                process_id: app.process_id() as u32,
-                title: source.title().unwrap_or_default(),
-                source,
-            })
+    let windows = content.windows().into_iter();
+    let windows = windows.filter(|source| source.window_layer() == 0);
+    let windows = windows.filter_map(|source| {
+        let app = source.owning_application()?;
+        Some(Window {
+            id: source.window_id(),
+            app: app.application_name(),
+            process_id: app.process_id() as u32,
+            title: source.title().unwrap_or_default().trim().to_owned(),
+            is_on_screen: source.is_on_screen(),
+            source,
         })
-        .collect())
+    });
+    Ok(windows.collect())
+}
+
+/// Lists the windows of all apps, on every desktop. Fails without screen recording permission.
+pub fn windows() -> Result<Vec<Window>, Error> {
+    let mut windows = all_windows()?;
+    let traits = windows.iter().map(|window| {
+        let (width, height) = window.size();
+        Traits {
+            process_id: window.process_id,
+            shorter_side: width.min(height),
+            has_title: !window.title.is_empty(),
+            is_on_screen: window.is_on_screen,
+        }
+    });
+    let traits: Vec<_> = traits.collect();
+    let mut is_listed = traits.iter().map(|window| window.is_listed(&traits));
+    windows.retain(|_| is_listed.next() == Some(true));
+    Ok(windows)
+}
+
+impl Window {
+    /// Its width and height now, in points. They change while it comes out of the Dock.
+    pub fn size(&self) -> (f64, f64) {
+        let size = self.source.frame().size;
+        (size.width, size.height)
+    }
+}
+
+/// The window with this ID, or nothing if it was closed.
+pub fn window(id: u32) -> Result<Option<Window>, Error> {
+    Ok(all_windows()?.into_iter().find(|window| window.id == id))
 }
 
 /// What to capture.
@@ -376,5 +429,45 @@ impl Capture {
     /// Stops the capture and waits until macOS confirms it.
     pub fn stop(self) -> Result<(), Error> {
         Ok(self.stream.stop_capture()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn traits(process_id: u32, side: f64, has_title: bool, is_on_screen: bool) -> Traits {
+        Traits {
+            process_id,
+            shorter_side: side,
+            has_title,
+            is_on_screen,
+        }
+    }
+
+    fn listed(all: &[Traits]) -> Vec<bool> {
+        all.iter().map(|window| window.is_listed(all)).collect()
+    }
+
+    #[test]
+    fn a_window_on_another_desktop_is_listed_without_its_helpers() {
+        let full_screen = [
+            traits(1, 1130.0, true, false),
+            traits(1, 39.0, false, false),
+            traits(1, 500.0, false, false),
+        ];
+        assert_eq!(listed(&full_screen), [true, false, false]);
+    }
+
+    #[test]
+    fn an_app_without_titles_is_listed_only_while_it_can_be_seen() {
+        let apps = [
+            traits(1, 600.0, false, true),
+            traits(1, 1.0, false, true),
+            traits(2, 500.0, false, false),
+            traits(3, 600.0, true, true),
+            traits(3, 117.0, false, true),
+        ];
+        assert_eq!(listed(&apps), [true, false, false, true, false]);
     }
 }

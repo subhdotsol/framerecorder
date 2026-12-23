@@ -8,14 +8,14 @@ I wanted something that records my screen, zooms in where I click and makes the 
 
 **Recording**
 
-- Records a whole display, one window, or an area you drag.
+- Records a whole display, one window, or an area you drag. The list has the windows of all your desktops, also those of full screen apps.
 - Records your microphone, the sound of the Mac, and your camera. The camera is kept in its own file, so you can still move or hide it later. If you record both sounds, each one is also saved separately.
 - Pause, resume, countdown, and a shortcut to start and stop from any app.
 - If the app crashes or the disk fills up, you keep what was recorded so far.
 
 **Editing**
 
-When you stop, the editor opens with your recording in it.
+When you stop, the editor opens with your recording in it. Library, editor and settings share one window.
 
 - Zooms to your clicks by itself. You can move, stretch, add or remove every zoom.
 - The pointer is drawn separately, so you can make it bigger, smoother, change its style or hide it after recording.
@@ -50,9 +50,9 @@ Measured on an M2 Pro with 16 GB of memory:
 | Download | 10.5 MB, most of it wallpapers |
 | App on disk | 12 MB |
 | Start, until the controls are on screen | 0.3 to 0.6 seconds |
-| Opening a recording in the editor | about 1 second |
-| Memory with the library open | 27 to 35 MB |
-| Memory with the editor open and paused | 35 to 90 MB |
+| Opening a recording in the editor | about 0.2 seconds |
+| Memory with the library open | 27 to 35 MB, and 50 to 90 MB once you have used the editor |
+| Memory with the editor open and paused | 60 to 95 MB |
 | Memory while recording 1080p | about 75 MB |
 | Memory while recording 4K | about 250 MB |
 | Exporting 11 seconds of Full HD video | about 3.5 seconds |

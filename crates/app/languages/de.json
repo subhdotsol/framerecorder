@@ -26,6 +26,7 @@
   "Arrow": "Pfeil",
   "Auto": "Auto",
   "Back to the Standard Look": "Zurück zum Standard-Look",
+  "Back to the library": "Zurück zur Mediathek",
   "Background blur": "Hintergrundunschärfe",
   "Behavior": "Verhalten",
   "Blur": "Unschärfe",
@@ -303,7 +304,6 @@
   "The app was closed during this recording.": "Die App wurde während dieser Aufnahme beendet.",
   "The app was closed right after a recording started. Nothing of it could be saved.": "Die App wurde direkt nach dem Start einer Aufnahme beendet. Davon konnte nichts gesichert werden.",
   "The camera sent no pictures.": "Die Kamera hat keine Bilder gesendet.",
-  "The editor could not be opened: {}.": "Der Editor konnte nicht geöffnet werden: {}.",
   "The export is not finished": "Der Export ist noch nicht fertig",
   "The export was stopped.": "Der Export wurde gestoppt.",
   "The mask stays on its place in the recording while the video zooms. It does not follow what scrolls or moves. For passwords and other secrets, a color is safest.": "Die Maske bleibt an ihrer Stelle in der Aufnahme, während das Video zoomt. Sie folgt nichts, was scrollt oder sich bewegt. Für Passwörter und andere Geheimnisse ist eine Farbe am sichersten.",
@@ -346,6 +346,7 @@
   "Whole Picture": "Ganzes Bild",
   "Wide": "Breit",
   "Windows": "Fenster",
+  "Windows on Other Desktops": "Fenster auf anderen Schreibtischen",
   "Your own wallpapers": "Eigene Hintergrundbilder",
   "Your recordings": "Deine Aufnahmen",
   "Your text": "Dein Text",
@@ -355,7 +356,6 @@
   "Zoom to clicks in new recordings": "In neuen Aufnahmen auf Klicks zoomen",
   "a name cannot be empty or start with a dot": "ein Name darf nicht leer sein oder mit einem Punkt beginnen",
   "a name cannot contain / or :": "ein Name darf weder / noch : enthalten",
-  "close its editor first": "schließe zuerst den Editor",
   "could not move the recording to the Trash: {}": "die Aufnahme konnte nicht in den Papierkorb gelegt werden: {}",
   "macOS": "macOS",
   "macOS applies the permission after the app starts again": "macOS übernimmt die Berechtigung nach einem Neustart der App",
@@ -381,6 +381,5 @@
   "{} is not a video that can be played.": "{} ist kein Video, das wiedergegeben werden kann.",
   "{} recordings": "{} Aufnahmen",
   "{} × {} pixels": "{} × {} Pixel",
-  "{}.": "{}.",
-  "“{}” is open in the editor": "„{}“ ist im Editor geöffnet"
+  "{}.": "{}."
 }

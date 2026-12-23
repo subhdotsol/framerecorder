@@ -15,7 +15,7 @@ use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use crate::home::label;
 use crate::lang::{later, t};
 use crate::library;
-use crate::studio::Selection;
+use crate::studio::{Selection, Studio};
 use crate::theme::{grey, white};
 use crate::tracks::speed_name;
 use crate::widgets::*;
@@ -427,7 +427,6 @@ pub struct Panels {
     /// What only one kind of mask needs.
     mask_strength: Retained<NSView>,
     mask_color: Retained<NSView>,
-    target: Retained<AnyObject>,
     mtm: MainThreadMarker,
 }
 
@@ -444,7 +443,7 @@ fn view(stack: Retained<NSStackView>) -> Retained<NSView> {
 
 impl Builder<'_> {
     fn add(&mut self, value: Value, control: Retained<NSControl>) {
-        // SAFETY: the target implements the action, and lives as long as the app.
+        // SAFETY: the target implements the action, and nothing uses it once it is gone.
         unsafe {
             control.setTarget(Some(self.target));
             control.setAction(Some(sel!(changeValue:)));
@@ -507,7 +506,7 @@ impl Builder<'_> {
         well.heightAnchor()
             .constraintEqualToConstant(28.0)
             .setActive(true);
-        // SAFETY: the target implements the action, and lives as long as the app.
+        // SAFETY: the target implements the action, and nothing uses it once it is gone.
         unsafe {
             well.setTarget(Some(self.target));
             well.setAction(Some(sel!(pickColor:)));
@@ -690,7 +689,7 @@ impl Panels {
             .widthAnchor()
             .constraintEqualToConstant(INNER)
             .setActive(true);
-        // SAFETY: the target implements the action, and lives as long as the app.
+        // SAFETY: the target implements the action, and nothing uses it once it is gone.
         unsafe {
             caption.setTarget(Some(target));
             caption.setAction(Some(sel!(changeCaption:)));
@@ -776,7 +775,7 @@ impl Panels {
         note.widthAnchor()
             .constraintEqualToConstant(INNER)
             .setActive(true);
-        // SAFETY: the target implements the action, and lives as long as the app.
+        // SAFETY: the target implements the action, and nothing uses it once it is gone.
         unsafe {
             note.setTarget(Some(target));
             note.setAction(Some(sel!(changeNote:)));
@@ -873,7 +872,6 @@ impl Panels {
             note,
             mask_strength,
             mask_color,
-            target: target.retain(),
             mtm,
         };
         panels.show_kind(0);
@@ -931,15 +929,15 @@ impl Panels {
         }
     }
 
-    /// Lists the wallpapers: ours, those that come with the app, the user's own, and those of macOS. Small versions of them are
-    /// loaded in the background.
-    pub fn fill_pictures(&self, samples: Option<&Samples>) {
+    /// Lists the wallpapers: ours, those that come with the app, the user's own, and those of
+    /// macOS. Small versions of them are loaded in the background.
+    pub fn fill_pictures(&self, editor: &Studio, samples: Option<&Samples>) {
         for row in self.pictures.arrangedSubviews() {
             row.removeFromSuperview();
         }
         let mut choices = self.choices.borrow_mut();
         // Tags are places in this list, so the old pictures stay in it without a button on screen.
-        let target = &*self.target;
+        let target: &AnyObject = editor;
         let add = icon_button(
             "plus",
             t("Add a picture"),
@@ -980,12 +978,13 @@ impl Panels {
         }
         self.pictures
             .addArrangedSubview(&grid(&tiles, 5, 6.0, self.mtm));
+        let editor = editor.id();
         std::thread::spawn(move || {
             for (file, tag) in waiting {
                 let side = 2 * TILE.width as i32;
                 let picture = autoreleasepool(|_| editor::samples::picture(&file, side));
                 if let Some(picture) = picture.map(crate::home::Made) {
-                    crate::studio::on_main(move |studio| studio.show_picture(tag, picture));
+                    crate::studio::on_main(editor, move |studio| studio.show_picture(tag, picture));
                 }
             }
         });

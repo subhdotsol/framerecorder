@@ -29,6 +29,7 @@ use crate::settings::{
     NOT_IN_DOCK_WHILE_RECORDING, RATE, SYSTEM_AUDIO, Settings,
 };
 use crate::shortcuts;
+use crate::studio::Studio;
 
 const SCREEN_SETTINGS: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
@@ -107,9 +108,9 @@ pub struct Ivars {
     panel: RefCell<Option<Rc<Panel>>>,
     home: OnceCell<Retained<Home>>,
     hot_key: RefCell<Option<HotKey>>,
-    /// The editors that are open, by their recording.
-    editors: RefCell<Vec<(PathBuf, u32)>>,
-    /// The controls were hidden for an editor, and come back when it is closed.
+    /// The editor, while a recording is open in it.
+    studio: RefCell<Option<Retained<Studio>>>,
+    /// The controls were hidden for the editor, and come back when it is closed.
     is_hidden_for_editor: Cell<bool>,
     /// The menu of the menu bar item and of the options button.
     menu: OnceCell<Retained<NSMenu>>,
@@ -160,6 +161,12 @@ define_class!(
         // A recording in progress is saved first.
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _: &NSApplication) -> NSApplicationTerminateReply {
+            if let Some(studio) = self.studio() {
+                if !studio.may_close() {
+                    return NSApplicationTerminateReply::TerminateCancel;
+                }
+                studio.save();
+            }
             if self.ivars().state.get() == State::Idle {
                 return NSApplicationTerminateReply::TerminateNow;
             }
@@ -283,7 +290,12 @@ define_class!(
 
         #[unsafe(method(showRecordings:))]
         fn show_recordings(&self, _: Option<&AnyObject>) {
-            self.home().show();
+            // Later, because a button of the editor may be what caused this.
+            on_main(|app| {
+                if app.leave_editor() {
+                    app.home().show();
+                }
+            });
         }
 
         /// Makes room for whatever will be recorded.
@@ -295,7 +307,9 @@ define_class!(
 
         #[unsafe(method(showSettings:))]
         fn show_settings(&self, _: Option<&AnyObject>) {
-            self.home().show_settings();
+            if self.leave_editor() {
+                self.home().show_settings();
+            }
         }
 
         #[unsafe(method(editLast:))]
@@ -386,6 +400,15 @@ define_class!(
     }
 );
 
+/// The start of a title that would make a menu too wide.
+fn shortened(title: &str) -> String {
+    const LONGEST: usize = 60;
+    match title.char_indices().nth(LONGEST) {
+        Some((end, _)) => format!("{}…", title[..end].trim_end()),
+        None => title.into(),
+    }
+}
+
 /// Menu items carry their target as a number: displays as their ID, windows as its negative, and
 /// these two.
 const SELECT_AREA: isize = isize::MAX;
@@ -455,7 +478,7 @@ impl App {
             panel: RefCell::default(),
             home: OnceCell::new(),
             hot_key: RefCell::default(),
-            editors: RefCell::default(),
+            studio: RefCell::default(),
             is_hidden_for_editor: Cell::default(),
             menu: OnceCell::new(),
             item: OnceCell::new(),
@@ -486,48 +509,55 @@ impl App {
         panel.clone()
     }
 
-    /// Whether an editor for `video` is open.
-    pub fn is_editing(&self, video: &Path) -> bool {
-        let editors = self.ivars().editors.borrow();
-        editors.iter().any(|(file, _)| file == video)
+    pub fn studio(&self) -> Option<Retained<Studio>> {
+        self.ivars().studio.borrow().clone()
     }
 
-    /// Opens the editor in its own process, or brings the one for `video` to the front.
+    /// Opens `video` in the editor, which takes the place of the library in its window.
     pub fn edit(&self, video: &Path) {
-        let editors = &mut *self.ivars().editors.borrow_mut();
-        if let Some((_, editor)) = editors.iter().find(|(file, _)| file == video) {
-            let running =
-                NSRunningApplication::runningApplicationWithProcessIdentifier(*editor as i32);
-            if let Some(running) = running {
-                running.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
-            }
+        if self.studio().is_some_and(|studio| studio.video() == video) {
+            return self.home().bring_to_front();
+        }
+        if !self.leave_editor() {
             return;
         }
-        let started = std::env::current_exe()
-            .and_then(|program| Command::new(program).arg("--edit").arg(video).spawn());
-        match started {
-            Ok(mut editor) => {
-                let id = editor.id();
-                editors.push((video.into(), id));
-                std::thread::spawn(move || {
-                    let _ = editor.wait();
-                    on_main(move |app| app.editor_closed(id));
-                });
+        match Studio::open(video, self.mtm()) {
+            Ok(studio) => {
+                *self.ivars().studio.borrow_mut() = Some(studio.clone());
+                self.home().show_editor(&studio);
+                self.update_dock(true);
+                self.home().bring_to_front();
             }
-            Err(error) => {
-                let text = t("The editor could not be opened: {}.");
-                self.say(fill(text, &[&error.to_string()]), None);
+            Err(reason) => {
+                let alert = NSAlert::new(self.mtm());
+                let title = NSString::from_str(t("The recording cannot be edited"));
+                alert.setMessageText(&title);
+                alert.setInformativeText(&NSString::from_str(&sentence(&reason)));
+                NSApplication::sharedApplication(self.mtm()).activate();
+                alert.runModal();
             }
         }
     }
 
-    fn editor_closed(&self, id: u32) {
-        let is_last = {
-            let editors = &mut *self.ivars().editors.borrow_mut();
-            editors.retain(|(_, editor)| *editor != id);
-            editors.is_empty()
+    /// Closes the editor, if one is open. Says no if the user wants to wait for an export.
+    fn leave_editor(&self) -> bool {
+        let may_leave = self.studio().is_none_or(|studio| studio.may_close());
+        if may_leave {
+            self.close_editor();
+        }
+        may_leave
+    }
+
+    /// Puts the library back into the window, whether it is still open or not.
+    pub fn close_editor(&self) {
+        let Some(studio) = self.ivars().studio.take() else {
+            return;
         };
-        if is_last && self.ivars().is_hidden_for_editor.take() {
+        studio.close();
+        self.home().hide_editor();
+        self.add_shortcuts();
+        self.windows_changed();
+        if self.ivars().is_hidden_for_editor.take() {
             self.show_controls();
         }
     }
@@ -535,10 +565,13 @@ impl App {
     /// Goes straight from a recording to its editor. The controls would cover its timeline.
     fn edit_new(&self, video: &Path) {
         self.say(None, None);
-        self.panel().hide();
-        self.update_camera();
-        self.ivars().is_hidden_for_editor.set(true);
+        // Closes the editor before, which brings the controls back.
         self.edit(video);
+        if self.studio().is_some() {
+            self.panel().hide();
+            self.update_camera();
+            self.ivars().is_hidden_for_editor.set(true);
+        }
     }
 
     pub fn settings(&self) -> &Settings {
@@ -875,8 +908,12 @@ impl App {
             Event::Saved(file, reason) => {
                 let name = file.file_stem().unwrap_or_default().to_string_lossy();
                 match reason {
-                    // Nothing to tell, so the video itself comes next.
-                    None if !setting(NO_EDITOR) => self.edit_new(&file),
+                    // Nothing to tell, so the video itself comes next, unless an export would end.
+                    None if !setting(NO_EDITOR)
+                        && self.studio().is_none_or(|studio| !studio.is_exporting()) =>
+                    {
+                        self.edit_new(&file);
+                    }
                     None => self.say(fill(t("Saved {}"), &[&name]), Some(file)),
                     Some(problem) => {
                         self.say(fill(t("{} Saved {}"), &[&problem, &name]), Some(file));
@@ -1119,30 +1156,27 @@ impl App {
         }
         let select = self.add_item(menu, t("Select Area…"), None);
         select.setTag(SELECT_AREA);
-        let own = std::process::id();
-        let windows = capture::windows().unwrap_or_default();
-        // Windows without a title are usually helpers of a window that has one.
-        let has_title = |id| {
-            windows
-                .iter()
-                .any(|w| w.process_id == id && !w.title.trim().is_empty())
-        };
-        let is_useful = |w: &&capture::Window| {
-            w.process_id != own && (!w.title.trim().is_empty() || !has_title(w.process_id))
-        };
-        let windows: Vec<_> = windows.iter().filter(is_useful).collect();
-        if !windows.is_empty() {
-            menu.addItem(&NSMenuItem::sectionHeaderWithTitle(
-                &NSString::from_str(t("Windows")),
-                self.mtm(),
-            ));
-        }
-        for window in windows {
-            let name = match window.title.trim() {
-                "" => window.app.clone(),
-                title => format!("{}: {title}", window.app),
-            };
-            add(Target::Window(window.id), &name);
+        let mut windows = capture::windows().unwrap_or_default();
+        windows.retain(|window| window.process_id != std::process::id());
+        // All windows of an app next to each other.
+        windows.sort_by_cached_key(|w| (w.app.to_lowercase(), w.title.to_lowercase()));
+        let (here, elsewhere): (Vec<_>, Vec<_>) =
+            windows.into_iter().partition(|window| window.is_on_screen);
+        for (title, windows) in [
+            (t("Windows"), here),
+            (t("Windows on Other Desktops"), elsewhere),
+        ] {
+            if !windows.is_empty() {
+                let title = NSString::from_str(title);
+                menu.addItem(&NSMenuItem::sectionHeaderWithTitle(&title, self.mtm()));
+            }
+            for window in windows {
+                let name = match &*window.title {
+                    "" => window.app.clone(),
+                    title => format!("{}: {}", window.app, shortened(title)),
+                };
+                add(Target::Window(window.id), &name);
+            }
         }
         // A window that was closed stays chosen. Recording it then explains the problem.
         if !self

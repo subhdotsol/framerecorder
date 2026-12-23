@@ -26,6 +26,7 @@
   "Arrow": "Mũi tên",
   "Auto": "Tự động",
   "Back to the Standard Look": "Trở về giao diện chuẩn",
+  "Back to the library": "Quay lại thư viện",
   "Background blur": "Làm mờ nền",
   "Behavior": "Hành vi",
   "Blur": "Làm mờ",
@@ -303,7 +304,6 @@
   "The app was closed during this recording.": "Ứng dụng đã bị đóng trong khi ghi bản ghi này.",
   "The app was closed right after a recording started. Nothing of it could be saved.": "Ứng dụng đã bị đóng ngay sau khi bắt đầu ghi. Không thể lưu được gì.",
   "The camera sent no pictures.": "Camera không gửi hình ảnh nào.",
-  "The editor could not be opened: {}.": "Không thể mở trình biên tập: {}.",
   "The export is not finished": "Chưa xuất xong",
   "The export was stopped.": "Đã dừng xuất.",
   "The mask stays on its place in the recording while the video zooms. It does not follow what scrolls or moves. For passwords and other secrets, a color is safest.": "Lớp che giữ nguyên vị trí trong bản ghi khi video thu phóng. Nó không đi theo những gì cuộn hoặc di chuyển. Với mật khẩu và các bí mật khác, dùng một màu là an toàn nhất.",
@@ -346,6 +346,7 @@
   "Whole Picture": "Toàn bộ hình",
   "Wide": "Ngang",
   "Windows": "Cửa sổ",
+  "Windows on Other Desktops": "Cửa sổ trên các màn hình nền khác",
   "Your own wallpapers": "Hình nền của bạn",
   "Your recordings": "Bản ghi của bạn",
   "Your text": "Văn bản của bạn",
@@ -355,7 +356,6 @@
   "Zoom to clicks in new recordings": "Phóng to chỗ bấm trong bản ghi mới",
   "a name cannot be empty or start with a dot": "tên không được để trống hoặc bắt đầu bằng dấu chấm",
   "a name cannot contain / or :": "tên không được chứa / hoặc :",
-  "close its editor first": "hãy đóng trình sửa của bản ghi này trước",
   "could not move the recording to the Trash: {}": "không thể chuyển bản ghi vào Thùng rác: {}",
   "macOS": "macOS",
   "macOS applies the permission after the app starts again": "macOS áp dụng quyền sau khi ứng dụng khởi động lại",
@@ -381,6 +381,5 @@
   "{} is not a video that can be played.": "{} không phải là video có thể phát.",
   "{} recordings": "{} bản ghi",
   "{} × {} pixels": "{} × {} pixel",
-  "{}.": "{}.",
-  "“{}” is open in the editor": "“{}” đang mở trong trình sửa"
+  "{}.": "{}."
 }

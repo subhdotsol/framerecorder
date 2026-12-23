@@ -26,6 +26,7 @@
   "Arrow": "Seta",
   "Auto": "Auto",
   "Back to the Standard Look": "Voltar ao Visual Padrão",
+  "Back to the library": "Voltar à biblioteca",
   "Background blur": "Desfoque do fundo",
   "Behavior": "Comportamento",
   "Blur": "Desfoque",
@@ -303,7 +304,6 @@
   "The app was closed during this recording.": "O app foi fechado durante esta gravação.",
   "The app was closed right after a recording started. Nothing of it could be saved.": "O app foi fechado logo após o início de uma gravação. Não foi possível salvar nada dela.",
   "The camera sent no pictures.": "A câmera não enviou imagens.",
-  "The editor could not be opened: {}.": "Não foi possível abrir o editor: {}.",
   "The export is not finished": "A exportação não terminou",
   "The export was stopped.": "A exportação foi interrompida.",
   "The mask stays on its place in the recording while the video zooms. It does not follow what scrolls or moves. For passwords and other secrets, a color is safest.": "A máscara fica no seu lugar na gravação enquanto o vídeo dá zoom. Ela não acompanha o que rola ou se move. Para senhas e outros segredos, uma cor é o mais seguro.",
@@ -346,6 +346,7 @@
   "Whole Picture": "Imagem Inteira",
   "Wide": "Horizontal",
   "Windows": "Janelas",
+  "Windows on Other Desktops": "Janelas em outras mesas",
   "Your own wallpapers": "Suas imagens de fundo",
   "Your recordings": "Suas gravações",
   "Your text": "Seu texto",
@@ -355,7 +356,6 @@
   "Zoom to clicks in new recordings": "Zoom nos cliques em novas gravações",
   "a name cannot be empty or start with a dot": "o nome não pode ficar vazio nem começar com ponto",
   "a name cannot contain / or :": "o nome não pode conter / ou :",
-  "close its editor first": "feche o editor dela primeiro",
   "could not move the recording to the Trash: {}": "não foi possível mover a gravação para o Lixo: {}",
   "macOS": "macOS",
   "macOS applies the permission after the app starts again": "O macOS aplica a permissão depois que o app é reaberto",
@@ -381,6 +381,5 @@
   "{} is not a video that can be played.": "{} não é um vídeo que possa ser reproduzido.",
   "{} recordings": "{} gravações",
   "{} × {} pixels": "{} × {} pixels",
-  "{}.": "{}.",
-  "“{}” is open in the editor": "“{}” está aberta no editor"
+  "{}.": "{}."
 }

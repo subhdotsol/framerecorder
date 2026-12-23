@@ -7,11 +7,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use capture::{Error, RecordSettings, Recording, Rect, Source};
+use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
 
 use crate::area::Area;
 use crate::awake::Awake;
 use crate::lang::{fill, t};
 use crate::library::{self, Recovered, Running};
+
+/// How long an app may take to show its window again.
+const APPEARING: Duration = Duration::from_secs(2);
 
 /// What to record, by the ID macOS gives it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +144,10 @@ impl<F: Fn(Event)> Controller<F> {
     fn request(&mut self, request: Request) {
         if self.recording.is_some() || self.countdown.is_some() {
             return;
+        }
+        if let Target::Window(id) = request.target {
+            (self.send)(Event::State(State::Starting));
+            bring_forward(id);
         }
         if request.countdown == 0 {
             return self.start(request);
@@ -298,6 +306,39 @@ impl Active {
     }
 }
 
+/// Shows a window that is minimized or on another desktop, so that the user can work in it while it
+/// is recorded. Recording it works without this as well, unless it is minimized.
+fn bring_forward(id: u32) {
+    let find = || capture::window(id).ok().flatten();
+    let Some(window) = find().filter(|window| !window.is_on_screen) else {
+        return;
+    };
+    let app = NSRunningApplication::runningApplicationWithProcessIdentifier(
+        window.process_id.cast_signed(),
+    );
+    let Some(app) = app.and_then(|app| app.bundleURL()) else {
+        return;
+    };
+    // Unlike activating it, this also takes a window out of the Dock.
+    NSWorkspace::sharedWorkspace().openApplicationAtURL_configuration_completionHandler(
+        &app,
+        &NSWorkspaceOpenConfiguration::configuration(),
+        None,
+    );
+    // The video gets the size of the window, so it must no longer grow out of the Dock.
+    let start = Instant::now();
+    let mut size = None;
+    while start.elapsed() < APPEARING {
+        thread::sleep(Duration::from_millis(200));
+        let shown = find().filter(|window| window.is_on_screen);
+        let new = shown.map(|window| window.size());
+        if new.is_some() && new == size {
+            return;
+        }
+        size = new;
+    }
+}
+
 /// Finds the target again, because it may be gone since the user chose it.
 fn open(request: Request) -> Result<Active, String> {
     let settings = request.settings;
@@ -319,10 +360,9 @@ fn open(request: Request) -> Result<Active, String> {
             Recording::start(source, settings, &video)
         }
         Target::Window(id) => {
-            let windows = capture::windows().map_err(|e| explain(&e))?;
-            let window = windows.iter().find(|w| w.id == id);
+            let window = capture::window(id).map_err(|e| explain(&e))?;
             let window = window.ok_or_else(|| t("That window is no longer open."))?;
-            Recording::start(Source::Window(window), settings, &video)
+            Recording::start(Source::Window(&window), settings, &video)
         }
     };
     let recording = recording.map_err(|e| explain(&e))?;

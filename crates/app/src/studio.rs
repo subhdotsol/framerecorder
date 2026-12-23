@@ -1,10 +1,10 @@
-//! The editor of one recording. It runs in its own process, so that nothing of it stays in memory
-//! after its window is closed, and a problem in it cannot harm a recording.
+//! The editor of one recording. It is shown in the window of the library, and nothing of it is kept
+//! once the user goes back there.
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use dispatch2::{DispatchQueue, DispatchTime};
@@ -21,7 +21,7 @@ use editor::scene::{
 };
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::*;
 use objc2_foundation::{
     NSArray, NSAttributedString, NSNotification, NSObject, NSPoint, NSRect, NSRectEdge, NSRunLoop,
@@ -29,6 +29,7 @@ use objc2_foundation::{
 };
 use objc2_quartz_core::{CADisplayLink, CATransaction};
 
+use crate::app::App;
 use crate::controller::sentence;
 use crate::crop::Crop;
 use crate::export::{self, Export};
@@ -39,14 +40,12 @@ use crate::look;
 use crate::panel::{clock, icon_symbol};
 use crate::panels::{self, Choice, Panels};
 use crate::rail::Rail;
-use crate::settings::NOT_IN_DOCK;
 use crate::shortcuts::{self, Action};
 use crate::stage::Stage;
-use crate::theme::{self, accent, grey, white};
+use crate::theme::{accent, grey, white};
 use crate::tracks::{self, Tracks};
 use crate::widgets::{icon_button, slider, small_symbol, spacer, stack, text_button};
 
-const SIZE: NSSize = NSSize::new(1320.0, 840.0);
 const MIN_SIZE: NSSize = NSSize::new(980.0, 620.0);
 const RAIL: f64 = 40.0;
 const MARGIN: f64 = 14.0;
@@ -116,6 +115,8 @@ struct History {
 }
 
 pub struct Ivars {
+    /// What finishes in the background is only for the editor that asked for it.
+    id: u64,
     video: PathBuf,
     scene: RefCell<Scene>,
     history: RefCell<History>,
@@ -179,28 +180,6 @@ define_class!(
 
     unsafe impl NSObjectProtocol for Studio {}
 
-    unsafe impl NSApplicationDelegate for Studio {
-        #[unsafe(method(applicationDidFinishLaunching:))]
-        fn did_finish_launching(&self, _: &NSNotification) {
-            self.launch();
-        }
-
-        #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
-        fn should_terminate_after_last_window(&self, _: &NSApplication) -> bool {
-            true
-        }
-
-        #[unsafe(method(applicationShouldTerminate:))]
-        fn should_terminate(&self, _: &NSApplication) -> NSApplicationTerminateReply {
-            if self.may_close() {
-                self.save();
-                NSApplicationTerminateReply::TerminateNow
-            } else {
-                NSApplicationTerminateReply::TerminateCancel
-            }
-        }
-    }
-
     unsafe impl NSWindowDelegate for Studio {
         #[unsafe(method(windowDidResize:))]
         fn did_resize(&self, _: &NSNotification) {
@@ -212,16 +191,15 @@ define_class!(
             self.fit();
         }
 
-        // The appearance may have been changed in the settings, which are in another process.
-        #[unsafe(method(windowDidBecomeKey:))]
-        fn did_become_key(&self, _: &NSNotification) {
-            theme::apply(&NSApplication::sharedApplication(self.mtm()));
-            self.add_menu();
-        }
-
         #[unsafe(method(windowShouldClose:))]
         fn should_close(&self, _: &NSWindow) -> bool {
             self.may_close()
+        }
+
+        #[unsafe(method(windowWillClose:))]
+        fn will_close(&self, _: &NSNotification) {
+            // Later, because the window still needs its content.
+            crate::app::on_main(App::close_editor);
         }
     }
 
@@ -358,7 +336,7 @@ define_class!(
             };
             match library::add_wallpaper(&file) {
                 Ok(file) => {
-                    self.panels(|panels| panels.fill_pictures(Samples::new().as_ref()));
+                    self.panels(|panels| panels.fill_pictures(self, Samples::new().as_ref()));
                     self.change(|scene| scene.background = Background::Image(file));
                 }
                 Err(error) => self.say(&sentence(&error.to_string())),
@@ -675,7 +653,7 @@ define_class!(
                 (t("Apply My Saved Look"), sel!(applyLook:)),
                 (t("Back to the Standard Look"), sel!(resetLook:)),
             ] {
-                // SAFETY: `self` implements all of these, and lives as long as the app.
+                // SAFETY: `self` implements all of these, and nothing uses it once it is gone.
                 unsafe {
                     let title = NSString::from_str(title);
                     let item = menu.addItemWithTitle_action_keyEquivalent(
@@ -757,10 +735,10 @@ define_class!(
             }
             self.say(t("Listening…"));
             self.show_values();
-            let video = self.ivars().video.clone();
+            let (id, video) = (self.id(), self.ivars().video.clone());
             std::thread::spawn(move || {
                 let result = editor::captions::transcribe(&video);
-                on_main(move |studio| {
+                on_main(id, move |studio| {
                     studio.ivars().is_listening.set(false);
                     match result {
                         Ok(captions) if captions.is_empty() => {
@@ -792,7 +770,7 @@ define_class!(
         fn click_export(&self, control: &NSControl) {
             self.ivars().choice.borrow_mut().click(control.tag());
             // Later, because the control is replaced.
-            on_main(Self::fill_options);
+            on_main(self.id(), Self::fill_options);
         }
 
         #[unsafe(method(startExport:))]
@@ -847,17 +825,22 @@ define_class!(
     }
 );
 
-/// Runs `action` with the editor, if this process is one.
+/// Runs `action` with the editor, if it is open.
 pub fn with<T>(action: impl FnOnce(&Studio) -> T) -> Option<T> {
-    let mtm = MainThreadMarker::new()?;
-    let delegate = NSApplication::sharedApplication(mtm).delegate()?;
-    let delegate: &AnyObject = (*delegate).as_ref();
-    delegate.downcast_ref::<Studio>().map(action)
+    let studio = crate::app::with(App::studio)??;
+    Some(action(&studio))
 }
 
-pub fn on_main(action: impl FnOnce(&Studio) + Send + 'static) {
-    DispatchQueue::main().exec_async(move || {
-        with(action);
+/// Runs `action` on the main thread, soon, unless the editor with this ID was closed.
+pub fn on_main(id: u64, action: impl FnOnce(&Studio) + Send + 'static) {
+    DispatchQueue::main().exec_async(move || with_id(id, action));
+}
+
+fn with_id(id: u64, action: impl FnOnce(&Studio)) {
+    with(|studio| {
+        if studio.id() == id {
+            action(studio);
+        }
     });
 }
 
@@ -895,7 +878,9 @@ impl Studio {
             }
         };
         let preview = Preview::open(video, scene.clone(), mtm)?;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         let this = Self::alloc(mtm).set_ivars(Ivars {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
             video: video.into(),
             scene: RefCell::new(scene),
             history: RefCell::default(),
@@ -916,6 +901,14 @@ impl Studio {
         });
         // SAFETY: `init` of NSObject.
         Ok(unsafe { msg_send![super(this), init] })
+    }
+
+    pub fn id(&self) -> u64 {
+        self.ivars().id
+    }
+
+    pub fn video(&self) -> &Path {
+        &self.ivars().video
     }
 
     /// Seconds of the finished video.
@@ -1015,7 +1008,7 @@ impl Studio {
         action: Sel,
         icon: &str,
     ) -> Retained<NSMenuItem> {
-        // SAFETY: `self` implements every action used here, and lives as long as the app.
+        // SAFETY: `self` implements every action used here, and nothing uses it once it is gone.
         unsafe {
             let title = NSString::from_str(title);
             let item =
@@ -1334,8 +1327,9 @@ impl Studio {
         let change = ivars.changes.get() + 1;
         ivars.changes.set(change);
         let later = DispatchTime::try_from(SAVE_DELAY).unwrap_or(DispatchTime::NOW);
+        let id = self.id();
         let _ = DispatchQueue::main().after(later, move || {
-            with(|studio| {
+            with_id(id, |studio| {
                 if studio.ivars().changes.get() == change {
                     studio.save();
                 }
@@ -1363,7 +1357,7 @@ impl Studio {
         self.fit();
     }
 
-    fn save(&self) {
+    pub fn save(&self) {
         let ivars = self.ivars();
         if ivars.is_saved.get() {
             return;
@@ -1565,8 +1559,13 @@ impl Studio {
         }
     }
 
-    fn may_close(&self) -> bool {
-        if self.ivars().export.borrow().is_none() {
+    pub fn is_exporting(&self) -> bool {
+        self.ivars().export.borrow().is_some()
+    }
+
+    /// Asks the user if an export would end.
+    pub fn may_close(&self) -> bool {
+        if !self.is_exporting() {
             return true;
         }
         let alert = NSAlert::new(self.mtm());
@@ -1575,6 +1574,25 @@ impl Studio {
         alert.addButtonWithTitle(&NSString::from_str(t("Keep Exporting")));
         alert.addButtonWithTitle(&NSString::from_str(t("Stop and Close")));
         alert.runModal() == NSAlertSecondButtonReturn
+    }
+
+    /// Ends everything that would go on without the editor.
+    pub fn close(&self) {
+        self.save();
+        if let Some(stop) = &*self.ivars().export.borrow() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        self.ivars().preview.borrow_mut().pause();
+        // The link keeps the editor alive.
+        if let Some(link) = self.ivars().link.get() {
+            link.invalidate();
+        }
+        if let Some(views) = self.ivars().views.get() {
+            views.options.close();
+        }
+        if NSColorPanel::sharedColorPanelExists(self.mtm()) {
+            NSColorPanel::sharedColorPanel(self.mtm()).orderOut(None);
+        }
     }
 
     /// Opens the panel with the export options, or closes it.
@@ -1619,6 +1637,7 @@ impl Studio {
             self.ivars().video.clone(),
             self.ivars().scene.borrow().clone(),
         );
+        let id = self.id();
         std::thread::spawn(move || {
             // A file with the same name is only replaced by a complete one.
             let kind = to.extension().unwrap_or_default().to_string_lossy();
@@ -1629,7 +1648,7 @@ impl Studio {
                 let percent = (part * 100.0) as u32;
                 if percent > shown {
                     shown = percent;
-                    on_main(move |studio| studio.show_progress(part.into()));
+                    on_main(id, move |studio| studio.show_progress(part.into()));
                 }
                 !stop.load(Ordering::Relaxed)
             });
@@ -1639,7 +1658,7 @@ impl Studio {
                 }
                 Ok(outcome)
             });
-            on_main(move |studio| studio.finish_export(result, to));
+            on_main(id, move |studio| studio.finish_export(result, to));
         });
     }
 
@@ -1663,10 +1682,11 @@ impl Studio {
         }
     }
 
-    fn launch(&self) {
-        let views = self.ivars().views.get_or_init(|| self.build());
+    /// Shows the editor in `window`.
+    pub fn launch(&self, window: &NSWindow) {
+        let views = self.ivars().views.get_or_init(|| self.build(window));
         self.add_menu();
-        // SAFETY: `tick:` takes the link, and `self` lives as long as the app.
+        // SAFETY: `tick:` takes the link, which keeps `self` until the editor is closed.
         let link = unsafe {
             views
                 .stage
@@ -1675,26 +1695,13 @@ impl Studio {
         // SAFETY: a constant.
         unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
         let _ = self.ivars().link.set(link);
-        let app = NSApplication::sharedApplication(self.mtm());
-        if !crate::app::setting(NOT_IN_DOCK) {
-            app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
-        }
-        views.window.makeKeyAndOrderFront(None);
-        // The user has just stopped a recording or clicked on one, maybe while another app was in
-        // front. macOS would leave that one there if it is only asked politely.
-        views.window.orderFrontRegardless();
-        #[expect(
-            deprecated,
-            reason = "the replacement cannot bring a new process to the front"
-        )]
-        app.activateIgnoringOtherApps(true);
         self.fit();
         self.show_values();
         self.show_export();
         self.show_time();
-        // The window is on screen now. Samples and pictures follow.
-        on_main(|studio| {
-            studio.panels(|panels| panels.fill_pictures(Samples::new().as_ref()));
+        // The window is on screen by then. Samples and pictures follow.
+        on_main(self.id(), |studio| {
+            studio.panels(|panels| panels.fill_pictures(studio, Samples::new().as_ref()));
             studio.show_values();
             studio.load_pictures();
             studio.load_waves();
@@ -1712,6 +1719,7 @@ impl Studio {
                 continue;
             }
             views.tracks.expect_pictures(source);
+            let id = self.id();
             std::thread::spawn(move || {
                 let step = video.length / tracks::PICTURES as f64;
                 let moments: Vec<_> = (0..tracks::PICTURES)
@@ -1719,7 +1727,7 @@ impl Studio {
                     .collect();
                 media::thumbnails(&video.path, 180.0, &moments, |number, picture| {
                     let picture = Made(picture);
-                    on_main(move |studio| {
+                    on_main(id, move |studio| {
                         let picture = NSImage::initWithCGImage_size(
                             <NSImage as objc2::AnyThread>::alloc(),
                             &{ picture }.0,
@@ -1745,9 +1753,10 @@ impl Studio {
                 continue;
             }
             views.tracks.set_wave(sound.path.clone(), Vec::new());
+            let id = self.id();
             std::thread::spawn(move || {
                 let wave = mix::loudness(&sound.path, WAVE);
-                on_main(move |studio| {
+                on_main(id, move |studio| {
                     if let Some(views) = studio.ivars().views.get() {
                         views.tracks.set_wave(sound.path, wave);
                     }
@@ -1770,6 +1779,7 @@ impl Studio {
             (
                 "Frame Recorder",
                 vec![
+                    fixed(t("Settings…"), sel!(showSettings:), ",", command),
                     fixed(t("Close"), sel!(performClose:), "w", command),
                     fixed(t("Quit"), sel!(terminate:), "q", command),
                 ],
@@ -1830,7 +1840,7 @@ impl Studio {
     }
 
     fn button(&self, title: &str, action: Sel) -> Retained<NSButton> {
-        // SAFETY: `self` implements every action used here, and lives as long as the app.
+        // SAFETY: `self` implements every action used here, and nothing uses it once it is gone.
         unsafe {
             NSButton::buttonWithTitle_target_action(
                 &NSString::from_str(title),
@@ -1848,6 +1858,14 @@ impl Studio {
 
     fn build_head(&self) -> Head {
         let mtm = self.mtm();
+        // The app does this one, like the same button of the library.
+        let back = self.icon(
+            "chevron.left",
+            t("Back to the library"),
+            sel!(showRecordings:),
+        );
+        // SAFETY: without a target, an action goes to the app.
+        unsafe { back.setTarget(None) };
         let name = label(&self.name(), 14.0, true, 1.0, mtm);
         name.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
         let message = label("", 12.0, false, 0.6, mtm);
@@ -1881,7 +1899,7 @@ impl Studio {
         export.setContentTintColor(Some(&white()));
         let row = stack(
             &[
-                &name, &message, &progress, &cancel, &reveal, &undo, &redo, &export,
+                &back, &name, &message, &progress, &cancel, &reveal, &undo, &redo, &export,
             ],
             true,
             10.0,
@@ -1899,7 +1917,7 @@ impl Studio {
         }
     }
 
-    fn build(&self) -> Views {
+    fn build(&self, window: &NSWindow) -> Views {
         let mtm = self.mtm();
         let head = self.build_head();
         let has_facecam = self.ivars().preview.borrow().has_facecam();
@@ -1931,7 +1949,7 @@ impl Studio {
         }
         shape.setBordered(false);
         shape.setToolTip(Some(&NSString::from_str(t("Shape of the video"))));
-        // SAFETY: `self` implements the action, and lives as long as the app.
+        // SAFETY: `self` implements the action, and nothing uses it once it is gone.
         unsafe {
             shape.setTarget(Some(self));
             shape.setAction(Some(sel!(chooseShape:)));
@@ -1995,7 +2013,7 @@ impl Studio {
         let remove = self.icon("trash", t("Remove what is selected"), sel!(removeSelected:));
         let scale = slider(t("Zoom the timeline"), (0.0, 1.0), 110.0, mtm);
         scale.setToolTip(Some(&NSString::from_str(t("Zoom the timeline"))));
-        // SAFETY: `self` implements the action, and lives as long as the app.
+        // SAFETY: `self` implements the action, and nothing uses it once it is gone.
         unsafe {
             scale.setTarget(Some(self));
             scale.setAction(Some(sel!(zoomTimeline:)));
@@ -2008,7 +2026,14 @@ impl Studio {
         let tracks = Tracks::new(mtm);
         color_view(&tracks, &grey(0.07), 12.0);
 
-        let all = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::ZERO, SIZE));
+        let size = window
+            .contentView()
+            .map_or(MIN_SIZE, |view| view.frame().size);
+        let size = NSSize::new(
+            size.width.max(MIN_SIZE.width),
+            size.height.max(MIN_SIZE.height),
+        );
+        let all = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::ZERO, size));
         color_view(&all, &grey(0.03), 0.0);
         let parts: [&NSView; 9] = [
             &head.row, &rail, &side, &above, &stage, &left, &player, &end_row, &tracks,
@@ -2026,7 +2051,7 @@ impl Studio {
             // Next to the buttons that close and resize the window.
             head.row
                 .leadingAnchor()
-                .constraintEqualToAnchor_constant(&start, 86.0),
+                .constraintEqualToAnchor_constant(&start, 80.0),
             head.row
                 .trailingAnchor()
                 .constraintEqualToAnchor_constant(&end, -MARGIN),
@@ -2091,15 +2116,19 @@ impl Studio {
         ];
         NSLayoutConstraint::activateConstraints(&NSArray::from_retained_slice(&constraints));
 
-        let window = crate::home::plain_window(&self.name(), &all, SIZE, MIN_SIZE, mtm);
+        window.setTitle(&NSString::from_str(&self.name()));
         window.setDelegate(Some(ProtocolObject::from_ref(self)));
+        window.setContentMinSize(MIN_SIZE);
+        // The library can be smaller than the editor.
+        window.setContentSize(size);
+        window.setContentView(Some(&all));
         tracks.fit(&self.ivars().scene.borrow());
         all.layoutSubtreeIfNeeded();
         let options = NSPopover::new(mtm);
         options.setBehavior(NSPopoverBehavior::Transient);
         options.setContentViewController(Some(&NSViewController::new(mtm)));
         Views {
-            window,
+            window: window.retain(),
             stage,
             crop,
             tracks,
