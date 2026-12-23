@@ -117,17 +117,40 @@ impl Source {
     }
 }
 
-/// Width and height of a video in pixels.
-pub(crate) fn picture_size_of(path: &Path) -> Result<(u32, u32), Reason> {
-    let source = Source::open(path)?;
-    // SAFETY: a constant and a plain property read.
-    let size = unsafe {
-        source
-            .track(AVMediaTypeVideo.unwrap())
-            .map(|t| t.naturalSize())
-    };
-    let size = size.ok_or_else(|| format!("{} has no video", path.display()))?;
-    Ok((size.width as u32, size.height as u32))
+/// How the pictures of a video are stored. Phones do not turn them, but say how to show them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stored {
+    /// Width and height in pixels, before turning.
+    pub size: (u32, u32),
+    /// Quarter turns to the right that they need.
+    pub turns: u8,
+}
+
+impl Stored {
+    pub fn of(path: &Path) -> Result<Self, Reason> {
+        let source = Source::open(path)?;
+        // SAFETY: a constant and plain property reads.
+        let found = unsafe {
+            let track = source.track(AVMediaTypeVideo.unwrap());
+            track.map(|track| (track.naturalSize(), track.preferredTransform()))
+        };
+        let (size, turn) = found.ok_or_else(|| format!("{} has no video", path.display()))?;
+        let quarters = turn.b.atan2(turn.a) / std::f64::consts::FRAC_PI_2;
+        Ok(Self {
+            size: (size.width as u32, size.height as u32),
+            turns: (quarters.round() as i32).rem_euclid(4) as u8,
+        })
+    }
+
+    /// Width and height as they are shown.
+    pub fn upright(&self) -> (u32, u32) {
+        let (width, height) = self.size;
+        if self.turns.is_multiple_of(2) {
+            (width, height)
+        } else {
+            (height, width)
+        }
+    }
 }
 
 /// A Core Foundation string as the same Foundation string.
@@ -295,7 +318,7 @@ impl Film {
         let cuts = Cuts::new(&scene.parts, &reel.lengths()).joined();
         let has_facecam = scene.facecam.is_shown;
         let (screen, facecam) = open_part(&reel, cuts.parts()[0], has_facecam)?;
-        let size = render::output_size(&scene, reel.first().size, long);
+        let size = render::output_size(&scene, reel.first().size(), long);
         Ok(Self {
             sounds: scene.sounds.clone(),
             renderer: render::open(&reel, scene, size)?,
@@ -324,7 +347,8 @@ impl Film {
                 .screen
                 .at(in_file)
                 .ok_or("the recording has no pictures")?,
-            size: source.size,
+            size: source.size(),
+            turns: source.stored.turns,
             is_cropped: source.start == 0.0,
             facecam: self.facecam.as_mut().and_then(|frames| frames.at(in_file)),
         };

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use media::Reason;
 
-use crate::export::picture_size_of;
+use crate::export::Stored;
 use crate::scene::Extra;
 
 /// The facecam of a recording, next to its video.
@@ -17,9 +17,15 @@ pub struct Source {
     /// Where it is on the reel, in seconds.
     pub start: f64,
     pub length: f64,
-    /// Width and height in pixels.
-    pub size: (u32, u32),
+    pub(crate) stored: Stored,
     pub facecam: Option<PathBuf>,
+}
+
+impl Source {
+    /// Width and height in pixels.
+    pub fn size(&self) -> (u32, u32) {
+        self.stored.upright()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -35,7 +41,7 @@ impl Reel {
         };
         let mut start = 0.0;
         for extra in std::iter::once(&first).chain(extras) {
-            let size = picture_size_of(&extra.path).map_err(|_| {
+            let stored = Stored::of(&extra.path).map_err(|_| {
                 let name = extra.path.file_name().unwrap_or_default().to_string_lossy();
                 format!("the video {name} is missing or cannot be played")
             })?;
@@ -44,7 +50,7 @@ impl Reel {
                 path: extra.path.clone(),
                 start,
                 length: extra.length,
-                size,
+                stored,
                 facecam: facecam.exists().then_some(facecam),
             });
             start += extra.length;

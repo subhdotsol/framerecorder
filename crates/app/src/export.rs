@@ -184,15 +184,29 @@ impl Export {
     pub fn file(&self, video: &Path) -> PathBuf {
         let folder = folder(video);
         let name = video.file_stem().unwrap_or_default().to_string_lossy();
+        let name = original_name(&name, t("{} edited"));
         let kind = if self.is_gif { "gif" } else { "mp4" };
-        let first = folder.join(format!("{}.{kind}", fill(t("{} edited"), &[&name])));
+        let first = folder.join(format!("{}.{kind}", fill(t("{} edited"), &[name])));
         let others = (2..).map(|number| {
-            let name = fill(t("{} edited"), &[&name]);
+            let name = fill(t("{} edited"), &[name]);
             folder.join(format!("{name} {number}.{kind}"))
         });
         let mut files = std::iter::once(first).chain(others);
         files.find(|file| !file.exists()).unwrap_or_default()
     }
+}
+
+/// The name without what an earlier export has added, or it would be added again and again.
+fn original_name<'a>(name: &'a str, pattern: &str) -> &'a str {
+    let numbered = name.trim_end_matches(|letter: char| letter.is_ascii_digit());
+    let without_number = numbered.strip_suffix(' ').filter(|_| numbered != name);
+    let (before, after) = pattern.split_once("{}").unwrap_or_default();
+    [Some(name), without_number]
+        .into_iter()
+        .flatten()
+        .find_map(|name| name.strip_prefix(before)?.strip_suffix(after))
+        .filter(|name| !name.is_empty())
+        .unwrap_or(name)
 }
 
 /// Where exports go: next to the recording, unless the user has chosen another folder.
@@ -401,6 +415,21 @@ pub fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_says_only_once_that_it_was_edited() {
+        for (name, pattern, original) in [
+            ("a", "{} edited", "a"),
+            ("a edited", "{} edited", "a"),
+            ("a edited 12", "{} edited", "a"),
+            ("a 2", "{} edited", "a 2"),
+            ("edited", "{} edited", "edited"),
+            (" edited", "{} edited", " edited"),
+            ("a（編集済み）", "{}（編集済み）", "a"),
+        ] {
+            assert_eq!(original_name(name, pattern), original, "{name}");
+        }
+    }
 
     #[test]
     fn each_format_keeps_its_own_choice() {

@@ -18,7 +18,7 @@ use objc2_metal::{MTLDrawable, MTLPixelFormat};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 
 use crate::cuts::{Cuts, Part};
-use crate::export::picture_size_of;
+use crate::export::Stored;
 use crate::marks::Space;
 use crate::mix;
 use crate::reel::Reel;
@@ -91,7 +91,7 @@ struct Track {
 }
 
 impl Track {
-    /// All frames get the shape of `size`, which is that of the first video.
+    /// All frames get the shape of `size`, which is how the first video is stored.
     fn open(plan: &Plan, (width, height): (u32, u32), is_facecam: bool) -> Result<Self, Reason> {
         // Smaller frames than recorded save a lot of memory, and the preview is smaller anyway.
         let scale = f64::from(MAX_SIDE.min(width.max(height))) / f64::from(width.max(height));
@@ -169,7 +169,7 @@ impl Track {
 fn open_facecam(plan: &Plan) -> Result<Option<Track>, Reason> {
     let mut files = plan.reel.sources().iter();
     let file = files.find_map(|source| source.facecam.as_deref());
-    file.map(|file| Track::open(plan, picture_size_of(file)?, true))
+    file.map(|file| Track::open(plan, Stored::of(file)?.size, true))
         .transpose()
 }
 
@@ -222,9 +222,9 @@ impl Preview {
             sounds: &sounds,
             mtm,
         };
-        let screen = Track::open(&plan, reel.first().size, false)?;
+        let screen = Track::open(&plan, reel.first().stored.size, false)?;
         let facecam = open_facecam(&plan)?;
-        let size = render::canvas(&scene, reel.first().size, Side::Short(720));
+        let size = render::canvas(&scene, reel.first().size(), Side::Short(720));
         let renderer = render::open(&reel, scene, size)?;
         let layer = CAMetalLayer::new();
         layer.setDevice(Some(renderer.device()));
@@ -272,14 +272,14 @@ impl Preview {
 
     /// The size of an export with this longer side, or as large as the recording.
     pub fn output_size(&self, long: Option<u32>) -> (u32, u32) {
-        render::output_size(self.renderer.scene(), self.reel.first().size, long)
+        render::output_size(self.renderer.scene(), self.reel.first().size(), long)
     }
 
     /// Draws in the size at which the layer is shown, in pixels on its shorter side.
     pub fn fit(&mut self, short_side: u32) {
         let size = render::canvas(
             self.renderer.scene(),
-            self.reel.first().size,
+            self.reel.first().size(),
             Side::Short(short_side.max(2)),
         );
         if size != self.renderer.size() {
@@ -302,7 +302,7 @@ impl Preview {
         let (width, height) = self.renderer.size();
         let size = render::canvas(
             &scene,
-            self.reel.first().size,
+            self.reel.first().size(),
             Side::Short(width.min(height)),
         );
         let cuts = Cuts::new(&scene.parts, &self.reel.lengths());
@@ -509,7 +509,8 @@ impl Preview {
             let facecam = facecam.and_then(|track| track.current.as_ref());
             let pictures = Pictures {
                 screen,
-                size: source.size,
+                size: source.size(),
+                turns: source.stored.turns,
                 is_cropped: source.start == 0.0,
                 facecam: facecam.map(|(picture, _)| &**picture),
             };

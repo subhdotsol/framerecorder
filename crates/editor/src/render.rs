@@ -170,6 +170,8 @@ pub struct Pictures<'a> {
     pub screen: &'a CVPixelBuffer,
     /// The size it was recorded in. The picture may have been made smaller, in another shape.
     pub size: (u32, u32),
+    /// Quarter turns to the right that the picture needs. `size` is that of the turned one.
+    pub turns: u8,
     /// Only the recording itself is cropped, and not what was added.
     pub is_cropped: bool,
     pub facecam: Option<&'a CVPixelBuffer>,
@@ -301,7 +303,7 @@ impl Renderer {
         self.prepare(time, &commands)?;
         let canvas = [self.size.0 as f32, self.size.1 as f32];
         let view = self.motion.view(time);
-        let screen = self.planes(pictures.screen)?;
+        let screen = self.planes(pictures.screen, pictures.turns)?;
         let size = [pictures.size.0 as f32, pictures.size.1 as f32];
         let crop = if pictures.is_cropped {
             self.scene.crop
@@ -328,7 +330,7 @@ impl Renderer {
         self.draw_pointer(&encoder, canvas, area, view, time);
         let facecam = pictures.facecam.filter(|_| self.scene.facecam.is_shown);
         let facecam = match facecam {
-            Some(picture) => Some((self.planes(picture)?, picture_size(picture))),
+            Some(picture) => Some((self.planes(picture, 0)?, picture_size(picture))),
             None => None,
         };
         if let Some((planes, size)) = &facecam {
@@ -428,6 +430,7 @@ impl Renderer {
         };
         let quad = Quad {
             kind: planes.matrix,
+            third: [planes.turns, 0.0, 0.0, 0.0],
             ..whole(size)
         };
         let textures = planes.textures();
@@ -657,6 +660,7 @@ impl Renderer {
             radius: self.screen_radius(area),
             opacity: 1.0,
             kind: planes.matrix,
+            third: [planes.turns, 0.0, 0.0, 0.0],
             grow: 1.0,
             ..Quad::default()
         };
@@ -974,11 +978,12 @@ impl Renderer {
     }
 
     /// The brightness and color of a video frame, without copying them.
-    fn planes(&self, picture: &CVPixelBuffer) -> Result<Planes, Reason> {
+    fn planes(&self, picture: &CVPixelBuffer, turns: u8) -> Result<Planes, Reason> {
         Ok(Planes {
             luma: self.texture(picture, 0, MTLPixelFormat::R8Unorm)?,
             chroma: self.texture(picture, 1, MTLPixelFormat::RG8Unorm)?,
             matrix: if is_rec_601(picture) { 1.0 } else { 0.0 },
+            turns: turns.into(),
         })
     }
 
@@ -1042,6 +1047,7 @@ struct Planes {
     luma: CFRetained<CVMetalTexture>,
     chroma: CFRetained<CVMetalTexture>,
     matrix: f32,
+    turns: f32,
 }
 
 impl Planes {

@@ -133,6 +133,7 @@ pub fn thumbnails(
         let asset = AVURLAsset::URLAssetWithURL_options(&url, None);
         let generator = AVAssetImageGenerator::assetImageGeneratorWithAsset(&asset);
         generator.setMaximumSize(CGSize::new(side, side));
+        generator.setAppliesPreferredTrackTransform(true);
         for (number, moment) in moments.iter().enumerate() {
             let is_wanted = autoreleasepool(|_| {
                 let at = time((moment * 600.0) as i64, 600);

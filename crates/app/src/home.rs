@@ -432,6 +432,18 @@ define_class!(
             self.filter();
         }
 
+        /// Opens the editor. A click with Command or Shift only selects, for several at once.
+        #[unsafe(method(clickCard:))]
+        fn click_card(&self, click: &NSClickGestureRecognizer) {
+            let held = NSEventModifierFlags::Command | NSEventModifierFlags::Shift;
+            if click.modifierFlags().intersects(held) {
+                return;
+            }
+            if let Some(entry) = self.clicked(click) {
+                crate::app::on_main(move |app| app.edit(&entry.video));
+            }
+        }
+
         #[unsafe(method(openCard:))]
         fn open_card(&self, _: Option<&AnyObject>) {
             for entry in self.selected() {
@@ -813,6 +825,21 @@ impl Home {
             .setSelectionIndexPaths(&NSSet::from_retained_slice(&paths));
     }
 
+    /// The recording that was clicked on, unless it was on its trash button.
+    fn clicked(&self, click: &NSClickGestureRecognizer) -> Option<Entry> {
+        let views = self.views()?;
+        let grid = &views.grid;
+        let path = grid.indexPathForItemAtPoint(click.locationInView(Some(grid)))?;
+        let item = grid.itemAtIndexPath(&path)?;
+        let trash = &item.downcast_ref::<Card>()?.ivars().get()?.trash;
+        let place = click.locationInView(Some(trash));
+        if trash.mouse_inRect(place, trash.bounds()) {
+            return None;
+        }
+        let shown = self.ivars().shown.borrow();
+        shown.get(path.item() as usize).cloned()
+    }
+
     /// The recording of the card that `button` is on.
     fn entry_of(&self, button: &NSButton) -> Option<Entry> {
         let views = self.views()?;
@@ -1029,15 +1056,14 @@ impl Home {
                 Some(Card::class()),
                 &NSString::from_str(CARD_ID),
             );
-            let double = NSClickGestureRecognizer::initWithTarget_action(
+            let click = NSClickGestureRecognizer::initWithTarget_action(
                 NSClickGestureRecognizer::alloc(mtm),
                 Some(self),
-                Some(sel!(openCard:)),
+                Some(sel!(clickCard:)),
             );
-            double.setNumberOfClicksRequired(2);
-            // The first click still selects right away.
-            double.setDelaysPrimaryMouseButtonEvents(false);
-            grid.addGestureRecognizer(&double);
+            // The card is still selected right away.
+            click.setDelaysPrimaryMouseButtonEvents(false);
+            grid.addGestureRecognizer(&click);
         }
         grid.setDataSource(Some(ProtocolObject::from_ref(self)));
         grid.setDelegate(Some(ProtocolObject::from_ref(self)));

@@ -199,6 +199,7 @@ fragment float4 click(Pixel in [[stage_in]], constant Quad &q [[buffer(0)]]) {
     return float4(q.color.rgb, 1) * cover * q.opacity;
 }
 
+// `third.x` counts the quarter turns to the right that the picture needs.
 fragment float4 video(Pixel in [[stage_in]], constant Quad &q [[buffer(0)]],
                       texture2d<float> luma [[texture(0)]],
                       texture2d<float> chroma [[texture(1)]]) {
@@ -210,8 +211,17 @@ fragment float4 video(Pixel in [[stage_in]], constant Quad &q [[buffer(0)]],
     }
     float2 at = q.source.xy + (in.position.xy - q.area.xy) / q.area.zw * q.source.zw;
     float2 size = float2(luma.get_width(), luma.get_height());
-    // A smaller picture averages four places. One would skip lines, and small text would flicker.
     float2 pixel = abs(q.source.zw) / q.area.zw;
+    if (q.third.x == 1) {
+        at = float2(at.y, 1 - at.x);
+        pixel = pixel.yx;
+    } else if (q.third.x == 2) {
+        at = 1 - at;
+    } else if (q.third.x == 3) {
+        at = float2(1 - at.y, at.x);
+        pixel = pixel.yx;
+    }
+    // A smaller picture averages four places. One would skip lines, and small text would flicker.
     float2 step = select(float2(0), pixel / 4, pixel * size > 1.0);
     float y = 0;
     for (int i = 0; i < 4; i++) {
