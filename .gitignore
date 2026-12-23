@@ -7,3 +7,11 @@
 
 # macOS folder settings
 .DS_Store
+
+# Environment files
+.env
+.env.local
+
+# Frontend dependencies and build output
+node_modules/
+.next/
