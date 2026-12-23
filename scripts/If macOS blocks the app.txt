@@ -1,0 +1,20 @@
+HOW TO OPEN FRAME RECORDER
+
+First drag Frame Recorder into the Applications folder, and open it there.
+
+macOS says that Apple could not verify the app, because it is not signed with an
+Apple developer certificate yet. You only have to do this once:
+
+1. Click "Done", not "Move to Trash".
+
+2. Open System Settings > Privacy & Security.
+
+3. Scroll down to Security. It says that "Frame Recorder" was blocked.
+   Click "Open Anyway".
+
+4. Confirm with your password or Touch ID, then click "Open Anyway" once more
+   if macOS asks.
+
+No "Open Anyway" button? Try to open the app again, then look there once more.
+
+The code of the app is public: https://github.com/subhdotsol/framerecorder

@@ -74,7 +74,14 @@ You need a Mac with Apple silicon and macOS 15 or later.
 
 Download the DMG from the [latest release](https://github.com/subhdotsol/framerecorder/releases/latest), open it and drag the app into Applications.
 
-macOS blocks the app the first time, because it is not signed with an Apple developer certificate yet. You can allow it under System Settings > Privacy & Security.
+macOS blocks the app the first time, because it is not signed with an Apple developer certificate yet. To open it:
+
+1. Click **Done**, not "Move to Trash".
+2. Open **System Settings > Privacy & Security**.
+3. Scroll down to **Security**. It says that "Frame Recorder" was blocked. Click **Open Anyway**.
+4. Confirm with your password or Touch ID, then click **Open Anyway** once more if macOS asks.
+
+You only have to do this once for each download. If the button is not there, try to open the app again first.
 
 Then macOS asks for permission to record the screen. It only asks for the microphone, the camera and speech recognition when you use them.
 
