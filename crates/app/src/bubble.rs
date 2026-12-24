@@ -5,6 +5,7 @@ use capture::Camera;
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::*;
+use objc2_core_foundation::CGAffineTransform;
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
 use crate::lang::t;
@@ -52,6 +53,15 @@ impl Bubble {
             // Until the first picture is there.
             layer.setBackgroundColor(Some(&NSColor::blackColor().CGColor()));
             let picture = camera.preview();
+            // Like a mirror.
+            picture.setAffineTransform(CGAffineTransform {
+                a: -1.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0,
+                tx: 0.0,
+                ty: 0.0,
+            });
             picture.setFrame(frame);
             layer.addSublayer(&picture);
         }

@@ -381,6 +381,9 @@ impl Supervisor {
                 return Err(Error::Recording(reason));
             }
         }
+        if let Some(camera) = &self.camera {
+            camera.look_after();
+        }
         if self.space_checked.elapsed() > Duration::from_secs(1) {
             check_space(&self.path)?;
             self.space_checked = Instant::now();

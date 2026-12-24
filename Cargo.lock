@@ -37,7 +37,7 @@ dependencies = [
 
 [[package]]
 name = "capture"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "apple-cf",
  "block2",
@@ -93,7 +93,7 @@ checksum = "8ae0c359a5058039843557499a8a8704d8fd8c71f9d02c49aec64a3cf06a4baf"
 
 [[package]]
 name = "editor"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "block2",
  "gif",
@@ -124,7 +124,7 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "framerecorder"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "block2",
  "capture",
@@ -164,7 +164,7 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "media"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "block2",
  "objc2",

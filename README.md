@@ -9,7 +9,7 @@ I wanted something that records my screen, zooms in where I click and makes the 
 **Recording**
 
 - Records a whole display, one window, or an area you drag. The list has the windows of all your desktops, also those of full screen apps.
-- Records your microphone, the sound of the Mac, and your camera. The camera is kept in its own file, so you can still move or hide it later. If you record both sounds, each one is also saved separately.
+- Records your microphone, the sound of the Mac, and your camera. The camera is off until you turn it on. It is kept in its own file, so you can still move or hide it later. If you record both sounds, each one is also saved separately.
 - Pause, resume, countdown, and a shortcut to start and stop from any app.
 - Press ⌥⌘Z while you record to mark a place where the video should zoom in later.
 - If the app crashes or the disk fills up, you keep what was recorded so far.
@@ -66,7 +66,7 @@ Start times are typical values from repeated starts. They vary with how busy the
 
 The recording numbers are from an earlier build. They include Apple's video encoder, which runs outside the app and takes most of it, and an estimate for the frames waiting to be written.
 
-One exception: with the camera on, macOS loads its own video effects into every app that uses it, which adds 80 to 120 MB. I have not found a way to turn that off. The memory comes back when the camera is off.
+The camera adds about 10 MB, because its pictures do not go through the video effects of macOS. If you turn on one of them, like Portrait or Studio Light, they do, which adds 80 to 120 MB while the camera is on.
 
 ## Install
 

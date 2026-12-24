@@ -780,6 +780,8 @@ impl App {
 
     /// Shows the controls first. Everything else waits until they are on screen.
     fn launch(&self) {
+        // Nobody wants a camera that turns itself on.
+        set_setting(CAMERA, false);
         let panel = self.panel();
         self.show_target();
         self.update();
